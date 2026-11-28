@@ -1,13 +1,22 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const distDir = path.resolve(__dirname, '../dist');
+const aiStorePath = path.join(__dirname, '.ai-keys-store.json');
+
+let pineEngine = null;
+try {
+  pineEngine = await import('./pine-engine.mjs');
+} catch {
+  console.warn('Note: server/pine-engine.mjs not built yet; run `npm run build` to enable server-side Pine execution.');
+}
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 // Simple in-memory TTL cache
 const cache = new Map();
@@ -451,12 +460,10 @@ async function fetchYahooCandles(fullSymbol, ticker, interval) {
   return interval === '240' ? aggregateCandles(candles, 4) : candles;
 }
 
-app.get('/api/candles', async (req, res) => {
-  const fullSymbol = String(req.query.symbol || 'BINANCE:BTCUSDT').trim();
-  const interval = String(req.query.interval || '60').trim();
+async function fetchCandlesData(fullSymbol, interval) {
   const cacheKey = `candles:${fullSymbol}:${interval}`;
   const cached = getCache(cacheKey);
-  if (cached) return res.json(cached);
+  if (cached) return cached;
 
   const [exRaw, tickRaw] = fullSymbol.includes(':') ? fullSymbol.split(':') : ['', fullSymbol];
   const ex = exRaw.toUpperCase();
@@ -476,19 +483,293 @@ app.get('/api/candles', async (req, res) => {
       source = 'Global Market Live OHLCV';
     }
   } catch (primaryErr) {
-    // Secondary fallback to Yahoo if needed
     try {
       candles = await fetchYahooCandles(fullSymbol, ticker, interval);
       source = 'Global Market Live OHLCV';
     } catch (fallbackErr) {
       console.error(`Candles failed for ${fullSymbol} (${interval}):`, primaryErr.message, fallbackErr.message);
-      return res.status(200).json({ symbol: fullSymbol, interval, source: 'unavailable', candles: [], error: primaryErr.message });
+      return { symbol: fullSymbol, interval, source: 'unavailable', candles: [], error: primaryErr.message };
     }
   }
 
   const payload = { symbol: fullSymbol, interval, source, candles, updatedAt: Date.now() };
   setCache(cacheKey, payload, 20_000);
+  return payload;
+}
+
+app.get('/api/candles', async (req, res) => {
+  const fullSymbol = String(req.query.symbol || 'BINANCE:BTCUSDT').trim();
+  const interval = String(req.query.interval || '60').trim();
+  const payload = await fetchCandlesData(fullSymbol, interval);
   res.json(payload);
+});
+
+// ==================== AI INDICATOR VERIFICATION REST API v1 ====================
+function loadAiStore() {
+  try {
+    if (fs.existsSync(aiStorePath)) {
+      return JSON.parse(fs.readFileSync(aiStorePath, 'utf8'));
+    }
+  } catch {}
+  return { keys: [], scripts: [], logs: [] };
+}
+
+function saveAiStore(store) {
+  try {
+    fs.writeFileSync(aiStorePath, JSON.stringify(store, null, 2), 'utf8');
+  } catch {}
+}
+
+let aiStore = loadAiStore();
+
+// CORS middleware for external AI agents (ChatGPT Actions, Claude MCP, Python SDKs)
+app.use('/api/v1/ai', (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, X-API-Key, Content-Type');
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
+// Admin key synchronization from Admin Dashboard
+app.post('/api/admin/sync-keys', (req, res) => {
+  const incoming = Array.isArray(req.body?.keys) ? req.body.keys : null;
+  if (!incoming) return res.status(400).json({ ok: false, error: 'keys array required' });
+  aiStore.keys = incoming;
+  saveAiStore(aiStore);
+  res.json({ ok: true, count: aiStore.keys.length });
+});
+
+function requireAiKey(requiredScope) {
+  return (req, res, next) => {
+    const authHeader = String(req.headers.authorization || '').trim();
+    const xKey = String(req.headers['x-api-key'] || '').trim();
+    const token = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : xKey;
+
+    if (!token) {
+      return res.status(401).json({
+        ok: false,
+        status: 401,
+        error: 'Missing Authorization: Bearer <tvru_ai_live_...> or X-API-Key header',
+      });
+    }
+    const matched = (aiStore.keys || []).find((k) => k.key === token);
+    if (!matched) {
+      return res.status(401).json({ ok: false, status: 401, error: 'Invalid AI API key' });
+    }
+    if (!matched.active) {
+      return res.status(403).json({ ok: false, status: 403, error: 'API key is paused/disabled by admin' });
+    }
+    if (matched.expiresAt && Date.now() > new Date(matched.expiresAt).getTime()) {
+      return res.status(403).json({ ok: false, status: 403, error: 'API key has expired' });
+    }
+    if (requiredScope && !(matched.scopes || []).includes(requiredScope)) {
+      return res.status(403).json({
+        ok: false,
+        status: 403,
+        error: `API key missing required scope: ${requiredScope}`,
+      });
+    }
+    matched.requestCount = (matched.requestCount || 0) + 1;
+    matched.lastUsedAt = new Date().toISOString();
+    req.aiKey = matched;
+    next();
+  };
+}
+
+app.get('/api/v1/ai/openapi.json', (req, res) => {
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  res.json({
+    openapi: '3.1.0',
+    info: {
+      title: 'TradingView RU — AI Pine Script® Verification API',
+      version: '1.0.0',
+      description: 'Verify, auto-fix, and backtest Pine Script® v5/v6 indicators and strategies on live OHLCV candles.',
+    },
+    servers: [{ url: baseUrl }],
+    components: {
+      securitySchemes: {
+        BearerAuth: { type: 'http', scheme: 'bearer' },
+      },
+    },
+    security: [{ BearerAuth: [] }],
+    paths: {
+      '/api/v1/ai/status': { get: { operationId: 'getAiApiStatus', summary: 'Check API key status & scopes' } },
+      '/api/v1/ai/indicators/verify': {
+        post: {
+          operationId: 'verifyPineIndicator',
+          summary: 'Validate Pine Script® v5/v6 and run live OHLCV backtest',
+        },
+      },
+      '/api/v1/ai/scripts': {
+        get: { operationId: 'listSavedScripts', summary: 'List AI-accessible scripts' },
+        post: { operationId: 'saveVerifiedScript', summary: 'Save verified indicator script' },
+      },
+    },
+  });
+});
+
+app.get('/api/v1/ai/status', requireAiKey(null), (req, res) => {
+  res.json({
+    ok: true,
+    status: 200,
+    engineReady: Boolean(pineEngine),
+    keyName: req.aiKey.name,
+    scopes: req.aiKey.scopes,
+    rateLimitPerMin: req.aiKey.rateLimitPerMin,
+    requestCount: req.aiKey.requestCount,
+    savedScriptsCount: (aiStore.scripts || []).length,
+    time: new Date().toISOString(),
+  });
+});
+
+app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (req, res) => {
+  try {
+    if (!pineEngine) {
+      return res.status(503).json({
+        ok: false,
+        status: 503,
+        error: 'Server Pine engine bundle missing; run `npm run build` first.',
+      });
+    }
+    const { code, symbol = 'BINANCE:BTCUSDT', interval = '60', inputOverrides = {}, autoFix = true } = req.body || {};
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ ok: false, status: 400, error: 'Field "code" (Pine Script string) is required' });
+    }
+
+    const canBacktest = (req.aiKey.scopes || []).includes('pine:backtest');
+    const candleResp = await fetchCandlesData(String(symbol), String(interval));
+    const candles = candleResp.candles || [];
+    const result = pineEngine.executePineScript(code, candles, {
+      symbol: String(symbol),
+      interval: String(interval),
+      inputOverrides,
+    });
+
+    const errorsCount = result.validation.filter((v) => v.severity === 'error').length + (result.ok ? 0 : 1);
+    const warningsCount = result.validation.filter((v) => v.severity === 'warning').length;
+    const compatible = result.ok && errorsCount === 0;
+    const autoFixedCode =
+      autoFix && (errorsCount > 0 || warningsCount > 0)
+        ? pineEngine.autoFixPineForTradingView(code)
+        : undefined;
+    const bt = canBacktest && result.backtest ? result.backtest : null;
+
+    const payload = {
+      ok: result.ok,
+      status: result.ok ? 200 : 422,
+      error: result.error,
+      checkedAt: new Date().toISOString(),
+      source: 'api-server',
+      symbol: String(symbol),
+      interval: String(interval),
+      candlesCount: candles.length,
+      candlesSource: candleResp.source,
+      script: {
+        title: result.title,
+        shorttitle: result.shorttitle,
+        scriptType: result.scriptType,
+        version: result.version,
+        overlay: result.overlay,
+        plotsCount: result.plots.length,
+        markersCount: result.markers.length,
+        inputsCount: result.inputs.length,
+        inputs: result.inputs.map((i) => ({
+          id: i.id,
+          varName: i.varName,
+          title: i.title,
+          type: i.type,
+          defval: i.defval,
+        })),
+      },
+      validation: {
+        compatibleWithTradingView: compatible,
+        errorsCount,
+        warningsCount,
+        issues: result.validation,
+        autoFixedCode,
+      },
+      backtest: bt
+        ? {
+            initialCapital: bt.initialCapital,
+            finalEquity: bt.finalEquity,
+            netProfit: bt.netProfit,
+            netProfitPct: bt.netProfitPct,
+            totalTrades: bt.totalTrades,
+            winningTrades: bt.winningTrades,
+            losingTrades: bt.losingTrades,
+            winRatePct: bt.winRatePct,
+            profitFactor: bt.profitFactor,
+            maxDrawdownPct: bt.maxDrawdownPct,
+            sharpeRatio: bt.sharpeRatio,
+            buyAndHoldPct: bt.buyAndHoldPct,
+            recentTrades: bt.trades.slice(-10),
+          }
+        : null,
+      logs: result.logs,
+      execTimeMs: Number(result.execTimeMs.toFixed(2)),
+    };
+
+    aiStore.logs = [
+      {
+        id: `srvlog-${Date.now()}`,
+        timestamp: payload.checkedAt,
+        keyId: req.aiKey.id,
+        keyName: req.aiKey.name,
+        endpoint: 'POST /api/v1/ai/indicators/verify',
+        symbol: String(symbol),
+        interval: String(interval),
+        scriptTitle: result.title || 'Pine Script',
+        ok: result.ok,
+        compatibleWithTV: compatible,
+        errorsCount,
+        warningsCount,
+        netProfitPct: bt?.netProfitPct,
+        winRatePct: bt?.winRatePct,
+        totalTrades: bt?.totalTrades,
+        execTimeMs: payload.execTimeMs,
+        source: 'api-server',
+      },
+      ...(aiStore.logs || []),
+    ].slice(0, 100);
+    saveAiStore(aiStore);
+
+    res.status(result.ok ? 200 : 422).json(payload);
+  } catch (err) {
+    res.status(500).json({ ok: false, status: 500, error: err?.message || 'Verification failed' });
+  }
+});
+
+app.get('/api/v1/ai/scripts', requireAiKey('scripts:read'), (_req, res) => {
+  res.json({ ok: true, scripts: aiStore.scripts || [] });
+});
+
+app.post('/api/v1/ai/scripts', requireAiKey('scripts:write'), (req, res) => {
+  const { name, code } = req.body || {};
+  if (!name || !code) return res.status(400).json({ ok: false, error: 'name and code are required' });
+  const item = {
+    id: `aiscr-${Date.now()}`,
+    name: String(name),
+    code: String(code),
+    updatedAt: new Date().toISOString(),
+    createdByKey: req.aiKey.name,
+  };
+  aiStore.scripts = [item, ...(aiStore.scripts || [])].slice(0, 100);
+  saveAiStore(aiStore);
+  res.json({ ok: true, script: item });
+});
+
+app.get('/api/v1/ai/candles', requireAiKey('market:read'), async (req, res) => {
+  const fullSymbol = String(req.query.symbol || 'BINANCE:BTCUSDT').trim();
+  const interval = String(req.query.interval || '60').trim();
+  const payload = await fetchCandlesData(fullSymbol, interval);
+  res.json({ ok: true, ...payload });
+});
+
+app.get('/api/v1/ai/logs', requireAiKey(null), (_req, res) => {
+  res.json({ ok: true, logs: aiStore.logs || [] });
 });
 
 // Serve static Vite build

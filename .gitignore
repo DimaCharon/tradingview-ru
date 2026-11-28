@@ -8,3 +8,6 @@ dist/
 .vscode/
 .idea/
 coverage/
+server/.ai-keys-store.json
+server/pine-engine.mjs
+

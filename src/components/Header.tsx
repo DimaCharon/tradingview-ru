@@ -22,6 +22,8 @@ import {
   Flame,
   LogOut,
   BarChart3,
+  Crown,
+  KeyRound,
 } from 'lucide-react';
 import { TVLogo } from './TVLogo';
 import { useApp } from '../context/AppContext';
@@ -36,6 +38,7 @@ export const Header: React.FC = () => {
     toggleTheme,
     openSearchModal,
     user,
+    isAdmin,
     logout,
     setAuthOpen,
     setPublishIdeaOpen,
@@ -362,10 +365,18 @@ export const Header: React.FC = () => {
             >
               {user.loggedIn ? (
                 <>
-                  <span className="w-7 h-7 rounded-full bg-[#2962ff] text-white text-[12px] font-bold flex items-center justify-center">
+                  <span
+                    className="w-7 h-7 rounded-full text-white text-[12px] font-bold flex items-center justify-center relative"
+                    style={{ backgroundColor: user.avatarColor || '#2962ff' }}
+                  >
                     {user.username.slice(0, 2).toUpperCase()}
+                    {isAdmin && (
+                      <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-[#ff9800] text-white flex items-center justify-center ring-2 ring-white dark:ring-[#131722]">
+                        <Crown className="w-2.5 h-2.5" />
+                      </span>
+                    )}
                   </span>
-                  <span className="hidden lg:inline text-[13px] font-medium max-w-[90px] truncate">
+                  <span className="hidden lg:inline text-[13px] font-semibold max-w-[96px] truncate">
                     {user.username}
                   </span>
                 </>
@@ -375,19 +386,38 @@ export const Header: React.FC = () => {
             </button>
 
             {user.loggedIn && userMenuOpen && (
-              <div className="absolute right-0 top-full mt-2 w-[230px] bg-white dark:bg-[#1e222d] border border-[#e0e3eb] dark:border-[#2a2e39] rounded-xl shadow-2xl p-2 z-50">
+              <div className="absolute right-0 top-full mt-2 w-[250px] bg-white dark:bg-[#1e222d] border border-[#e0e3eb] dark:border-[#2a2e39] rounded-xl shadow-2xl p-2 z-50">
                 <div className="px-3 py-2 border-b border-[#e0e3eb] dark:border-[#2a2e39]">
-                  <div className="text-[14px] font-bold flex items-center gap-1.5">
-                    {user.username}
+                  <div className="text-[14px] font-bold flex flex-wrap items-center gap-1.5">
+                    <span>{user.username}</span>
+                    {isAdmin && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#ff9800] text-white font-bold inline-flex items-center gap-0.5">
+                        <Crown className="w-2.5 h-2.5" /> ADMIN
+                      </span>
+                    )}
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#2962ff] text-white font-semibold">
                       {user.plan}
                     </span>
                   </div>
-                  <div className="text-[12px] text-[#6a6d78] dark:text-[#787b86] truncate">{user.email}</div>
+                  <div className="text-[12px] text-[#6a6d78] dark:text-[#787b86] truncate mt-0.5">{user.email}</div>
                 </div>
                 <button
+                  onClick={() => go('/account')}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-[13px] font-semibold rounded-lg hover:bg-[#f0f3fa] dark:hover:bg-[#2a2e39] mt-1"
+                >
+                  {isAdmin ? (
+                    <>
+                      <KeyRound className="w-4 h-4 text-[#ff9800]" /> Админ-панель и API для ИИ
+                    </>
+                  ) : (
+                    <>
+                      <User className="w-4 h-4 text-[#2962ff]" /> Личный кабинет
+                    </>
+                  )}
+                </button>
+                <button
                   onClick={() => go('/chart')}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-[13px] rounded-lg hover:bg-[#f0f3fa] dark:hover:bg-[#2a2e39] mt-1"
+                  className="w-full flex items-center gap-2 px-3 py-2 text-[13px] rounded-lg hover:bg-[#f0f3fa] dark:hover:bg-[#2a2e39]"
                 >
                   <LineChart className="w-4 h-4 text-[#2962ff]" /> Мои Суперграфики
                 </button>
@@ -439,6 +469,7 @@ export const Header: React.FC = () => {
         <div className="xl:hidden bg-white dark:bg-[#131722] border-b border-[#e0e3eb] dark:border-[#2a2e39] px-4 py-3 space-y-1 shadow-xl max-h-[82dvh] overflow-y-auto pb-safe">
           {[
             { label: 'Главная', to: '/' },
+            { label: isAdmin ? '👑 Админ-панель и API для ИИ' : 'Личный кабинет', to: '/account' },
             { label: 'Суперграфики (Live)', to: '/chart' },
             { label: 'Обзор рынков', to: '/markets' },
             { label: 'Скринеры', to: '/screener' },

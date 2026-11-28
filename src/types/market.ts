@@ -133,9 +133,127 @@ export interface ChartPaneConfig {
   compareSymbols: string[];
 }
 
+export type SubscriptionPlan = 'Basic' | 'Essential' | 'Plus' | 'Premium';
+export type AccountRole = 'admin' | 'user';
+
+export type AiApiScope =
+  | 'pine:validate'
+  | 'pine:backtest'
+  | 'scripts:read'
+  | 'scripts:write'
+  | 'market:read';
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  email: string;
+  passwordHash: string;
+  role: AccountRole;
+  plan: SubscriptionPlan;
+  bio?: string;
+  avatarColor?: string;
+  createdAt: string;
+  lastLoginAt: string;
+}
+
 export interface UserProfile {
+  id: string;
   loggedIn: boolean;
   username: string;
   email: string;
-  plan: 'Basic' | 'Essential' | 'Plus' | 'Premium';
+  role: AccountRole;
+  plan: SubscriptionPlan;
+  bio?: string;
+  avatarColor?: string;
+  createdAt?: string;
+}
+
+export interface AiApiKey {
+  id: string;
+  name: string;
+  key: string;
+  prefix: string;
+  scopes: AiApiScope[];
+  active: boolean;
+  createdBy: string;
+  createdAt: string;
+  lastUsedAt?: string;
+  requestCount: number;
+  rateLimitPerMin: number;
+  expiresAt?: string;
+}
+
+export interface AiVerificationLog {
+  id: string;
+  timestamp: string;
+  keyId: string;
+  keyName: string;
+  endpoint: string;
+  symbol: string;
+  interval: string;
+  scriptTitle: string;
+  ok: boolean;
+  compatibleWithTV: boolean;
+  errorsCount: number;
+  warningsCount: number;
+  netProfitPct?: number;
+  winRatePct?: number;
+  totalTrades?: number;
+  execTimeMs: number;
+  source: 'api-server' | 'browser-bridge' | 'playground';
+}
+
+export interface AiVerifyIndicatorRequest {
+  code: string;
+  symbol?: string;
+  interval?: string;
+  inputOverrides?: Record<string, any>;
+  autoFix?: boolean;
+}
+
+export interface AiVerifyIndicatorResponse {
+  ok: boolean;
+  status: number;
+  error?: string;
+  checkedAt: string;
+  source: 'api-server' | 'browser-bridge' | 'playground';
+  symbol?: string;
+  interval?: string;
+  candlesCount?: number;
+  candlesSource?: string;
+  script?: {
+    title: string;
+    shorttitle: string;
+    scriptType: 'indicator' | 'strategy';
+    version: number;
+    overlay: boolean;
+    plotsCount: number;
+    markersCount: number;
+    inputsCount: number;
+    inputs: { id: string; varName: string; title: string; type: string; defval: any }[];
+  };
+  validation?: {
+    compatibleWithTradingView: boolean;
+    errorsCount: number;
+    warningsCount: number;
+    issues: { line: number; severity: string; message: string; fixHint?: string }[];
+    autoFixedCode?: string;
+  };
+  backtest?: {
+    initialCapital: number;
+    finalEquity: number;
+    netProfit: number;
+    netProfitPct: number;
+    totalTrades: number;
+    winningTrades: number;
+    losingTrades: number;
+    winRatePct: number;
+    profitFactor: number;
+    maxDrawdownPct: number;
+    sharpeRatio: number;
+    buyAndHoldPct: number;
+    recentTrades: any[];
+  } | null;
+  logs?: string[];
+  execTimeMs?: number;
 }

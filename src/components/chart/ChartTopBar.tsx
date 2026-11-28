@@ -27,6 +27,8 @@ import {
   FastForward,
   Cpu,
   Globe,
+  KeyRound,
+  User,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { CHART_INTERVALS, CHART_STYLES } from '../../data/studies';
@@ -65,6 +67,7 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
     barReplayIndex,
     setBarReplayIndex,
     pushToast,
+    isAdmin,
   } = useApp();
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -118,6 +121,11 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
             <div className="fixed left-2 top-[44px] w-[240px] bg-white dark:bg-[#1e222d] border border-[#e0e3eb] dark:border-[#2a2e39] rounded-xl shadow-2xl p-1.5 z-50">
               {[
                 { label: 'Главная TradingView', to: '/', icon: <Home className="w-4 h-4" /> },
+                {
+                  label: isAdmin ? 'Админ и API для ИИ' : 'Личный кабинет',
+                  to: '/account',
+                  icon: isAdmin ? <KeyRound className="w-4 h-4" /> : <User className="w-4 h-4" />,
+                },
                 { label: 'Обзор рынков', to: '/markets', icon: <BarChart3 className="w-4 h-4" /> },
                 { label: 'Скринеры', to: '/screener', icon: <Sliders className="w-4 h-4" /> },
                 { label: 'Тепловые карты', to: '/heatmap', icon: <LayoutGrid className="w-4 h-4" /> },

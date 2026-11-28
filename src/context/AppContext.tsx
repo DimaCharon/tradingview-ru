@@ -10,6 +10,14 @@ import {
   ChartLayoutMode,
   ChartPaneConfig,
   UserProfile,
+  UserAccount,
+  AccountRole,
+  SubscriptionPlan,
+  AiApiKey,
+  AiApiScope,
+  AiVerificationLog,
+  AiVerifyIndicatorRequest,
+  AiVerifyIndicatorResponse,
 } from '../types/market';
 import { CATALOG_SYMBOLS, DEFAULT_WATCHLISTS, SYMBOL_LOOKUP } from '../data/catalog';
 import { INITIAL_IDEAS } from '../data/ideas';
@@ -27,6 +35,16 @@ import {
   fetchQuotesSmart,
   isStaticHosting,
 } from '../utils/clientData';
+import {
+  buildOpenApiSpec,
+  createDefaultAccounts,
+  createDefaultAiKeys,
+  DEFAULT_ADMIN_ID,
+  executeAiVerifyRequest,
+  generateAiApiKey,
+  hashPassword,
+  verifyPassword,
+} from '../utils/aiBridge';
 
 function readRouteFromLocation(): { pathname: string; search: string } {
   if (typeof window === 'undefined') return { pathname: '/', search: '' };
@@ -38,7 +56,7 @@ function readRouteFromLocation(): { pathname: string; search: string } {
     }
     // Strip repo subpath like /tradingview-ru or /tradingview-ru/
     const parts = window.location.pathname.split('/').filter(Boolean);
-    const known = new Set(['chart', 'markets', 'screener', 'heatmap', 'calendar', 'ideas', 'scripts', 'brokers', 'pricing', 'symbols']);
+    const known = new Set(['chart', 'markets', 'screener', 'heatmap', 'calendar', 'ideas', 'scripts', 'brokers', 'pricing', 'symbols', 'account']);
     if (parts.length >= 2 && known.has(parts[1])) {
       return { pathname: '/' + parts.slice(1).join('/'), search: window.location.search || '' };
     }
@@ -156,10 +174,43 @@ interface AppContextValue {
   addIdeaComment: (ideaId: string, text: string) => void;
   publishIdea: (idea: Omit<CommunityIdea, 'id' | 'publishedAt' | 'likes' | 'comments'>) => void;
 
-  // Modals & User
+  // Accounts, Auth, Admin & AI API System
+  accounts: UserAccount[];
   user: UserProfile;
+  isAdmin: boolean;
+  loginWithCredentials: (identifier: string, password: string) => { ok: boolean; error?: string };
+  registerAccount: (username: string, email: string, password: string) => { ok: boolean; error?: string };
+  loginAsAdminQuick: () => void;
   loginDemo: (username: string, email: string) => void;
   logout: () => void;
+  updateProfile: (patch: { username?: string; bio?: string; avatarColor?: string }) => { ok: boolean; error?: string };
+  changePassword: (currentPassword: string, newPassword: string) => { ok: boolean; error?: string };
+  adminCreateUser: (params: {
+    username: string;
+    email: string;
+    password: string;
+    role: AccountRole;
+    plan: SubscriptionPlan;
+  }) => { ok: boolean; error?: string };
+  adminUpdateUser: (id: string, patch: { role?: AccountRole; plan?: SubscriptionPlan }) => void;
+  adminDeleteUser: (id: string) => void;
+  // AI API Keys & Indicator Verification Logs (Admin)
+  aiApiKeys: AiApiKey[];
+  aiLogs: AiVerificationLog[];
+  createAiApiKey: (params: {
+    name: string;
+    scopes: AiApiScope[];
+    rateLimitPerMin: number;
+    expiresInDays?: number;
+  }) => AiApiKey | null;
+  toggleAiApiKey: (id: string) => void;
+  deleteAiApiKey: (id: string) => void;
+  runAiIndicatorVerify: (
+    apiKey: string,
+    request: AiVerifyIndicatorRequest,
+    source?: 'api-server' | 'browser-bridge' | 'playground'
+  ) => Promise<AiVerifyIndicatorResponse>;
+  clearAiLogs: () => void;
   searchOpen: boolean;
   setSearchOpen: (v: boolean) => void;
   searchTargetMode: 'chart' | 'symbol' | 'watchlist' | 'compare';
@@ -302,14 +353,94 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const [ideas, setIdeas] = useState<CommunityIdea[]>(() => loadLS('tv_ru_ideas', INITIAL_IDEAS));
-  const [user, setUser] = useState<UserProfile>(() =>
-    loadLS('tv_ru_user', {
-      loggedIn: false,
-      username: 'Trader_RU',
-      email: 'trader@example.ru',
-      plan: 'Basic',
-    })
+
+  // Full Account System (pre-seeded Admin account with max existing plan 'Premium')
+  const [accounts, setAccounts] = useState<UserAccount[]>(() => {
+    const saved = loadLS<UserAccount[]>('tv_ru_accounts_v1', []);
+    if (saved.length > 0 && saved.some((a) => a.role === 'admin')) return saved;
+    const defaults = createDefaultAccounts();
+    return saved.length > 0 ? [defaults[0], ...saved] : defaults;
+  });
+
+  const [sessionAccountId, setSessionAccountId] = useState<string | null>(() => {
+    const raw = localStorage.getItem('tv_ru_session_id_v1');
+    if (raw === '__logged_out__') return null;
+    if (raw) return raw;
+    // First visit: sign straight into the Admin account with max subscription
+    return DEFAULT_ADMIN_ID;
+  });
+
+  const activeAccount = useMemo(
+    () => (sessionAccountId ? accounts.find((a) => a.id === sessionAccountId) || null : null),
+    [accounts, sessionAccountId]
   );
+
+  const user: UserProfile = useMemo(() => {
+    if (!activeAccount) {
+      return {
+        id: 'guest',
+        loggedIn: false,
+        username: 'Гость',
+        email: '',
+        role: 'user',
+        plan: 'Basic',
+      };
+    }
+    return {
+      id: activeAccount.id,
+      loggedIn: true,
+      username: activeAccount.username,
+      email: activeAccount.email,
+      role: activeAccount.role,
+      plan: activeAccount.plan,
+      bio: activeAccount.bio,
+      avatarColor: activeAccount.avatarColor,
+      createdAt: activeAccount.createdAt,
+    };
+  }, [activeAccount]);
+
+  const isAdmin = user.loggedIn && user.role === 'admin';
+
+  // AI API Keys & Verification Audit Logs
+  const [aiApiKeys, setAiApiKeys] = useState<AiApiKey[]>(() => {
+    const saved = loadLS<AiApiKey[]>('tv_ru_ai_keys_v1', []);
+    return saved.length > 0 ? saved : createDefaultAiKeys();
+  });
+  const [aiLogs, setAiLogs] = useState<AiVerificationLog[]>(() =>
+    loadLS<AiVerificationLog[]>('tv_ru_ai_logs_v1', [])
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tv_ru_accounts_v1', JSON.stringify(accounts));
+    } catch {}
+  }, [accounts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tv_ru_session_id_v1', sessionAccountId ?? '__logged_out__');
+    } catch {}
+  }, [sessionAccountId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tv_ru_ai_keys_v1', JSON.stringify(aiApiKeys));
+    } catch {}
+    // Keep Express backend synchronized when running with Node server
+    if (!isStaticHosting()) {
+      fetch('/api/admin/sync-keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys: aiApiKeys }),
+      }).catch(() => {});
+    }
+  }, [aiApiKeys]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tv_ru_ai_logs_v1', JSON.stringify(aiLogs.slice(0, 100)));
+    } catch {}
+  }, [aiLogs]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchTargetMode, setSearchTargetMode] = useState<'chart' | 'symbol' | 'watchlist' | 'compare'>('chart');
@@ -778,19 +909,309 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [pushToast]
   );
 
-  // User
+  // ==================== ACCOUNTS, AUTH, ADMIN & AI API SYSTEM ====================
+  const loginWithCredentials = useCallback(
+    (identifier: string, password: string): { ok: boolean; error?: string } => {
+      const needle = identifier.trim().toLowerCase();
+      if (!needle || !password) {
+        return { ok: false, error: 'Введите email/логин и пароль.' };
+      }
+      const found = accounts.find(
+        (a) => a.email.toLowerCase() === needle || a.username.toLowerCase() === needle
+      );
+      if (!found || !verifyPassword(password, found.passwordHash)) {
+        return { ok: false, error: 'Неверный логин/email или пароль.' };
+      }
+      const now = new Date().toISOString();
+      setAccounts((prev) =>
+        prev.map((a) => (a.id === found.id ? { ...a, lastLoginAt: now } : a))
+      );
+      setSessionAccountId(found.id);
+      setAuthOpen(false);
+      pushToast(
+        `С возвращением, ${found.username}!`,
+        found.role === 'admin'
+          ? `Админ-аккаунт · Подписка ${found.plan}`
+          : `Тариф ${found.plan}`,
+        'success'
+      );
+      return { ok: true };
+    },
+    [accounts, pushToast]
+  );
+
+  const registerAccount = useCallback(
+    (username: string, email: string, password: string): { ok: boolean; error?: string } => {
+      const cleanName = username.trim();
+      const cleanEmail = email.trim().toLowerCase();
+      if (cleanName.length < 2) return { ok: false, error: 'Имя должно содержать минимум 2 символа.' };
+      if (!cleanEmail.includes('@')) return { ok: false, error: 'Укажите корректный email.' };
+      if (password.length < 6) return { ok: false, error: 'Пароль должен быть не короче 6 символов.' };
+      if (accounts.some((a) => a.email.toLowerCase() === cleanEmail)) {
+        return { ok: false, error: 'Аккаунт с таким email уже существует.' };
+      }
+      if (accounts.some((a) => a.username.toLowerCase() === cleanName.toLowerCase())) {
+        return { ok: false, error: 'Это имя пользователя уже занято.' };
+      }
+      const now = new Date().toISOString();
+      const colors = ['#2962ff', '#089981', '#7e57c2', '#f57c00', '#e91e63'];
+      const next: UserAccount = {
+        id: `acc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        username: cleanName,
+        email: cleanEmail,
+        passwordHash: hashPassword(password),
+        role: 'user',
+        plan: 'Basic',
+        bio: '',
+        avatarColor: colors[accounts.length % colors.length],
+        createdAt: now,
+        lastLoginAt: now,
+      };
+      setAccounts((prev) => [...prev, next]);
+      setSessionAccountId(next.id);
+      setAuthOpen(false);
+      pushToast(`Аккаунт ${cleanName} создан!`, 'Тариф Basic активирован', 'success');
+      return { ok: true };
+    },
+    [accounts, pushToast]
+  );
+
+  const loginAsAdminQuick = useCallback(() => {
+    const adminAcc = accounts.find((a) => a.role === 'admin');
+    if (!adminAcc) return;
+    setSessionAccountId(adminAcc.id);
+    setAuthOpen(false);
+    pushToast(
+      `Вход в Админ-аккаунт: ${adminAcc.username}`,
+      `Подписка ${adminAcc.plan} · Доступ к выпуску API для ИИ`,
+      'success'
+    );
+  }, [accounts, pushToast]);
+
   const loginDemo = useCallback(
     (username: string, email: string) => {
-      setUser({ loggedIn: true, username: username || 'Trader_RU', email: email || 'trader@tradingview.ru', plan: 'Premium' });
-      setAuthOpen(false);
-      pushToast(`Добро пожаловать, ${username || 'Trader_RU'}!`, 'Подключён демо-аккаунт с сохранением настроек', 'success');
+      const existing = accounts.find(
+        (a) =>
+          a.email.toLowerCase() === email.trim().toLowerCase() ||
+          a.username.toLowerCase() === username.trim().toLowerCase()
+      );
+      if (existing) {
+        setSessionAccountId(existing.id);
+        setAuthOpen(false);
+        pushToast(`Добро пожаловать, ${existing.username}!`, `Подписка ${existing.plan}`, 'success');
+        return;
+      }
+      registerAccount(username || 'Trader_RU', email || 'trader@tradingview.ru', 'trader1234');
     },
-    [pushToast]
+    [accounts, registerAccount, pushToast]
   );
 
   const logout = useCallback(() => {
-    setUser((u) => ({ ...u, loggedIn: false }));
-    pushToast('Вы вышли из аккаунта', undefined, 'info');
+    setSessionAccountId(null);
+    pushToast('Вы вышли из аккаунта', 'Войдите снова в любой момент', 'info');
+  }, [pushToast]);
+
+  const updateProfile = useCallback(
+    (patch: { username?: string; bio?: string; avatarColor?: string }): { ok: boolean; error?: string } => {
+      if (!activeAccount) return { ok: false, error: 'Необходимо войти в аккаунт.' };
+      if (patch.username) {
+        const clean = patch.username.trim();
+        if (clean.length < 2) return { ok: false, error: 'Имя должно быть не короче 2 символов.' };
+        if (
+          accounts.some(
+            (a) => a.id !== activeAccount.id && a.username.toLowerCase() === clean.toLowerCase()
+          )
+        ) {
+          return { ok: false, error: 'Имя пользователя уже занято.' };
+        }
+      }
+      setAccounts((prev) =>
+        prev.map((a) =>
+          a.id === activeAccount.id
+            ? {
+                ...a,
+                username: patch.username ? patch.username.trim() : a.username,
+                bio: patch.bio !== undefined ? patch.bio : a.bio,
+                avatarColor: patch.avatarColor || a.avatarColor,
+              }
+            : a
+        )
+      );
+      pushToast('Профиль обновлён', undefined, 'success');
+      return { ok: true };
+    },
+    [activeAccount, accounts, pushToast]
+  );
+
+  const changePassword = useCallback(
+    (currentPassword: string, newPassword: string): { ok: boolean; error?: string } => {
+      if (!activeAccount) return { ok: false, error: 'Необходимо войти в аккаунт.' };
+      if (!verifyPassword(currentPassword, activeAccount.passwordHash)) {
+        return { ok: false, error: 'Текущий пароль указан неверно.' };
+      }
+      if (newPassword.length < 6) {
+        return { ok: false, error: 'Новый пароль должен содержать минимум 6 символов.' };
+      }
+      setAccounts((prev) =>
+        prev.map((a) =>
+          a.id === activeAccount.id ? { ...a, passwordHash: hashPassword(newPassword) } : a
+        )
+      );
+      pushToast('Пароль успешно изменён', 'Новый хеш сохранён в аккаунте', 'success');
+      return { ok: true };
+    },
+    [activeAccount, pushToast]
+  );
+
+  const adminCreateUser = useCallback(
+    (params: {
+      username: string;
+      email: string;
+      password: string;
+      role: AccountRole;
+      plan: SubscriptionPlan;
+    }): { ok: boolean; error?: string } => {
+      if (!isAdmin) return { ok: false, error: 'Только для администратора.' };
+      const cleanName = params.username.trim();
+      const cleanEmail = params.email.trim().toLowerCase();
+      if (cleanName.length < 2 || !cleanEmail.includes('@') || params.password.length < 6) {
+        return { ok: false, error: 'Проверьте имя (≥2), email и пароль (≥6 символов).' };
+      }
+      if (accounts.some((a) => a.email.toLowerCase() === cleanEmail || a.username.toLowerCase() === cleanName.toLowerCase())) {
+        return { ok: false, error: 'Пользователь с таким именем или email уже существует.' };
+      }
+      const now = new Date().toISOString();
+      const next: UserAccount = {
+        id: `acc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        username: cleanName,
+        email: cleanEmail,
+        passwordHash: hashPassword(params.password),
+        role: params.role,
+        plan: params.plan,
+        avatarColor: params.role === 'admin' ? '#2962ff' : '#089981',
+        createdAt: now,
+        lastLoginAt: now,
+      };
+      setAccounts((prev) => [...prev, next]);
+      pushToast('Пользователь создан', `${cleanName} (${params.plan})`, 'success');
+      return { ok: true };
+    },
+    [isAdmin, accounts, pushToast]
+  );
+
+  const adminUpdateUser = useCallback(
+    (id: string, patch: { role?: AccountRole; plan?: SubscriptionPlan }) => {
+      if (!isAdmin) return;
+      setAccounts((prev) =>
+        prev.map((a) =>
+          a.id === id
+            ? {
+                ...a,
+                role: a.id === activeAccount?.id ? 'admin' : patch.role ?? a.role,
+                plan: patch.plan ?? a.plan,
+              }
+            : a
+        )
+      );
+      pushToast('Права/подписка пользователя обновлены', undefined, 'success');
+    },
+    [isAdmin, activeAccount, pushToast]
+  );
+
+  const adminDeleteUser = useCallback(
+    (id: string) => {
+      if (!isAdmin || id === activeAccount?.id) return;
+      setAccounts((prev) => prev.filter((a) => a.id !== id));
+      pushToast('Аккаунт удалён', undefined, 'info');
+    },
+    [isAdmin, activeAccount, pushToast]
+  );
+
+  // ==================== ADMIN AI API KEYS & VERIFICATION ENGINE ====================
+  const createAiApiKey = useCallback(
+    (params: {
+      name: string;
+      scopes: AiApiScope[];
+      rateLimitPerMin: number;
+      expiresInDays?: number;
+    }): AiApiKey | null => {
+      if (!isAdmin) {
+        pushToast('Доступ запрещён', 'Выпуск API-ключей доступен только Администратору', 'danger');
+        return null;
+      }
+      const key = generateAiApiKey();
+      const item: AiApiKey = {
+        id: `aikey-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: params.name.trim() || 'AI Agent Key',
+        key,
+        prefix: `${key.slice(0, 18)}...${key.slice(-4)}`,
+        scopes: params.scopes.length > 0 ? params.scopes : ['pine:validate', 'pine:backtest'],
+        active: true,
+        createdBy: user.username,
+        createdAt: new Date().toISOString(),
+        requestCount: 0,
+        rateLimitPerMin: params.rateLimitPerMin || 60,
+        expiresAt: params.expiresInDays
+          ? new Date(Date.now() + params.expiresInDays * 86400_000).toISOString()
+          : undefined,
+      };
+      setAiApiKeys((prev) => [item, ...prev]);
+      pushToast('API-ключ для ИИ выпущен!', `${item.name} (${item.prefix})`, 'success');
+      return item;
+    },
+    [isAdmin, user.username, pushToast]
+  );
+
+  const toggleAiApiKey = useCallback(
+    (id: string) => {
+      if (!isAdmin) return;
+      setAiApiKeys((prev) => prev.map((k) => (k.id === id ? { ...k, active: !k.active } : k)));
+    },
+    [isAdmin]
+  );
+
+  const deleteAiApiKey = useCallback(
+    (id: string) => {
+      if (!isAdmin) return;
+      setAiApiKeys((prev) => prev.filter((k) => k.id !== id));
+      pushToast('API-ключ отозван и удалён', undefined, 'info');
+    },
+    [isAdmin, pushToast]
+  );
+
+  const runAiIndicatorVerify = useCallback(
+    async (
+      apiKey: string,
+      request: AiVerifyIndicatorRequest,
+      source: 'api-server' | 'browser-bridge' | 'playground' = 'playground'
+    ): Promise<AiVerifyIndicatorResponse> => {
+      const { response, matchedKey, logEntry } = await executeAiVerifyRequest({
+        apiKey,
+        request,
+        issuedKeys: aiApiKeys,
+        source,
+      });
+      if (matchedKey) {
+        const now = new Date().toISOString();
+        setAiApiKeys((prev) =>
+          prev.map((k) =>
+            k.id === matchedKey.id
+              ? { ...k, requestCount: k.requestCount + 1, lastUsedAt: now }
+              : k
+          )
+        );
+      }
+      if (logEntry) {
+        setAiLogs((prev) => [logEntry, ...prev].slice(0, 100));
+      }
+      return response;
+    },
+    [aiApiKeys]
+  );
+
+  const clearAiLogs = useCallback(() => {
+    setAiLogs([]);
+    pushToast('Журнал проверок ИИ очищен', undefined, 'info');
   }, [pushToast]);
 
   const openSearchModal = useCallback((mode: 'chart' | 'symbol' | 'watchlist' | 'compare' = 'chart') => {
@@ -1151,6 +1572,94 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
     [pineLayers, openChart, navigate, pushToast]
   );
 
+  // Global Browser AI Bridge (`window.TradingViewAI` + `window.postMessage`)
+  // Allows AI agents, browser extensions, and external scripts to connect directly even on GitHub Pages
+  useEffect(() => {
+    const checkKey = (apiKey: string, requiredScope?: AiApiScope) => {
+      const clean = String(apiKey || '').trim().replace(/^Bearer\s+/i, '');
+      const found = aiApiKeys.find((k) => k.key === clean);
+      if (!found) return { ok: false as const, status: 401, error: 'Invalid API key' };
+      if (!found.active) return { ok: false as const, status: 403, error: 'API key disabled' };
+      if (found.expiresAt && Date.now() > new Date(found.expiresAt).getTime()) {
+        return { ok: false as const, status: 403, error: 'API key expired' };
+      }
+      if (requiredScope && !found.scopes.includes(requiredScope)) {
+        return { ok: false as const, status: 403, error: `Missing scope: ${requiredScope}` };
+      }
+      return { ok: true as const, key: found };
+    };
+
+    const bridge = {
+      version: '1.0.0',
+      getOpenApiSchema: () => buildOpenApiSpec(),
+      status: (apiKey: string) => {
+        const auth = checkKey(apiKey);
+        if (!auth.ok) return auth;
+        return {
+          ok: true,
+          status: 200,
+          keyName: auth.key.name,
+          scopes: auth.key.scopes,
+          rateLimitPerMin: auth.key.rateLimitPerMin,
+          savedScriptsCount: savedScripts.length,
+          activeChartLayers: pineLayers.length,
+        };
+      },
+      verifyIndicator: async (apiKey: string, request: AiVerifyIndicatorRequest) => {
+        return runAiIndicatorVerify(apiKey, request, 'browser-bridge');
+      },
+      listScripts: (apiKey: string) => {
+        const auth = checkKey(apiKey, 'scripts:read');
+        if (!auth.ok) return auth;
+        return {
+          ok: true,
+          status: 200,
+          savedScripts,
+          activeChartLayers: pineLayers.map((l) => ({
+            id: l.id,
+            name: l.name,
+            visible: l.visible,
+            code: l.code,
+          })),
+        };
+      },
+      saveScript: (apiKey: string, payload: { name: string; code: string; existingId?: string }) => {
+        const auth = checkKey(apiKey, 'scripts:write');
+        if (!auth.ok) return auth;
+        if (!payload?.name || !payload?.code) {
+          return { ok: false, status: 400, error: 'name and code are required' };
+        }
+        const saved = saveScriptToLibrary(payload.name, payload.code, payload.existingId);
+        return { ok: true, status: 200, script: saved };
+      },
+    };
+
+    (window as any).TradingViewAI = bridge;
+
+    const onMessage = async (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || msg.type !== 'TVRU_AI_REQUEST') return;
+      const { requestId, apiKey, action, payload } = msg;
+      let result: any = { ok: false, status: 400, error: 'Unknown action' };
+      try {
+        if (action === 'status') result = bridge.status(apiKey);
+        else if (action === 'verifyIndicator') result = await bridge.verifyIndicator(apiKey, payload || {});
+        else if (action === 'listScripts') result = bridge.listScripts(apiKey);
+        else if (action === 'saveScript') result = bridge.saveScript(apiKey, payload || {});
+        else if (action === 'openapi') result = bridge.getOpenApiSchema();
+      } catch (err: any) {
+        result = { ok: false, status: 500, error: err?.message || 'Internal error' };
+      }
+      event.source?.postMessage(
+        { type: 'TVRU_AI_RESPONSE', requestId, data: result },
+        { targetOrigin: '*' } as any
+      );
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [aiApiKeys, savedScripts, pineLayers, runAiIndicatorVerify, saveScriptToLibrary]);
+
   return (
     <AppContext.Provider
       value={{
@@ -1228,9 +1737,26 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
         toggleIdeaLike,
         addIdeaComment,
         publishIdea,
+        accounts,
         user,
+        isAdmin,
+        loginWithCredentials,
+        registerAccount,
+        loginAsAdminQuick,
         loginDemo,
         logout,
+        updateProfile,
+        changePassword,
+        adminCreateUser,
+        adminUpdateUser,
+        adminDeleteUser,
+        aiApiKeys,
+        aiLogs,
+        createAiApiKey,
+        toggleAiApiKey,
+        deleteAiApiKey,
+        runAiIndicatorVerify,
+        clearAiLogs,
         searchOpen,
         setSearchOpen,
         searchTargetMode,
