@@ -34,11 +34,11 @@ export const PineInputsModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[1px] p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-[1px] p-0 sm:p-4"
       onClick={() => setPineSettingsLayerId(null)}
     >
       <div
-        className="w-full max-w-[460px] rounded-xl bg-white dark:bg-[#1e222d] border border-[#e0e3eb] dark:border-[#2a2e39] shadow-2xl overflow-hidden"
+        className="w-full max-w-[460px] rounded-t-2xl sm:rounded-xl bg-white dark:bg-[#1e222d] border-t sm:border border-[#e0e3eb] dark:border-[#2a2e39] shadow-2xl overflow-hidden pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

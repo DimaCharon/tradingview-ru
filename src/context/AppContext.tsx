@@ -17,6 +17,7 @@ import {
   OHLCVCandle,
   PineExecutionResult,
   PineScriptLayer,
+  SavedPineScript,
 } from '../engine/pine/types';
 import { executePineScript } from '../engine/pine/runtime';
 import { applyInputsToPineCode } from '../engine/pine/validator';
@@ -96,10 +97,12 @@ interface AppContextValue {
   activePineLayerId: string;
   setActivePineLayerId: (id: string) => void;
   pineResults: Record<string, PineExecutionResult>;
-  addPineLayer: (name: string, code: string) => string;
+  addPineLayer: (name: string, code: string, savedScriptId?: string) => string;
   updatePineLayerCode: (id: string, code: string, name?: string) => void;
   togglePineLayerVisible: (id: string) => void;
   removePineLayer: (id: string) => void;
+  reorderPineLayer: (id: string, direction: 'up' | 'down') => void;
+  duplicatePineLayer: (id: string) => void;
   setPineInputOverride: (layerId: string, inputId: string, value: any) => void;
   setPineInputOverridesBatch: (layerId: string, overrides: Record<string, any>) => void;
   resetPineInputOverrides: (layerId: string) => void;
@@ -107,6 +110,13 @@ interface AppContextValue {
   openScriptInPineLab: (name: string, code: string, symbol?: string) => void;
   pineSettingsLayerId: string | null;
   setPineSettingsLayerId: (id: string | null) => void;
+  // Personal Saved Scripts ("Мои скрипты")
+  savedScripts: SavedPineScript[];
+  saveScriptToLibrary: (name: string, code: string, existingId?: string) => SavedPineScript;
+  createBlankScript: (type: 'indicator' | 'strategy') => void;
+  renameSavedScript: (id: string, name: string) => void;
+  duplicateSavedScript: (id: string) => void;
+  deleteSavedScript: (id: string) => void;
 
   // Watchlists
   watchlists: WatchlistGroup[];
@@ -877,9 +887,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [pineLayers, visibleCandles, activePane.symbol, activePane.interval]);
 
   const addPineLayer = useCallback(
-    (name: string, code: string) => {
+    (name: string, code: string, savedScriptId?: string) => {
       const id = `pine-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const next: PineScriptLayer = { id, name, code, visible: true, inputOverrides: {} };
+      const next: PineScriptLayer = {
+        id,
+        name,
+        code,
+        visible: true,
+        inputOverrides: {},
+        savedScriptId,
+      };
       setPineLayers((prev) => [...prev, next]);
       setActivePineLayerId(id);
       setChartEngineMode('pine');
@@ -911,6 +928,156 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (pineSettingsLayerId === id) setPineSettingsLayerId(null);
     },
     [activePineLayerId, pineSettingsLayerId]
+  );
+
+  const reorderPineLayer = useCallback((id: string, direction: 'up' | 'down') => {
+    setPineLayers((prev) => {
+      const idx = prev.findIndex((l) => l.id === id);
+      if (idx < 0) return prev;
+      const target = direction === 'up' ? idx - 1 : idx + 1;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  }, []);
+
+  const duplicatePineLayer = useCallback(
+    (id: string) => {
+      const src = pineLayers.find((l) => l.id === id);
+      if (!src) return;
+      const newId = `pine-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const copy: PineScriptLayer = {
+        ...src,
+        id: newId,
+        name: `${src.name} (копия)`,
+        inputOverrides: { ...src.inputOverrides },
+      };
+      setPineLayers((prev) => [...prev, copy]);
+      setActivePineLayerId(newId);
+      pushToast('Слой индикатора клонирован', copy.name, 'info');
+    },
+    [pineLayers, pushToast]
+  );
+
+  // Personal Saved Scripts Library ("Мои скрипты")
+  const [savedScripts, setSavedScripts] = useState<SavedPineScript[]>(() =>
+    loadLS<SavedPineScript[]>('tv_ru_saved_scripts', [
+      {
+        id: 'my-default-1',
+        name: 'Моя стратегия EMA + RSI',
+        code: PINE_LAB_TEMPLATES[0].code,
+        scriptType: 'strategy',
+        updatedAt: Date.now(),
+      },
+      {
+        id: 'my-default-2',
+        name: 'Мой осциллятор RSI Pro',
+        code: PINE_LAB_TEMPLATES[3].code,
+        scriptType: 'indicator',
+        updatedAt: Date.now() - 3600_000,
+      },
+    ])
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tv_ru_saved_scripts', JSON.stringify(savedScripts));
+    } catch {}
+  }, [savedScripts]);
+
+  const saveScriptToLibrary = useCallback(
+    (name: string, code: string, existingId?: string): SavedPineScript => {
+      const detectedType: 'indicator' | 'strategy' = /\bstrategy\s*\(/.test(code)
+        ? 'strategy'
+        : 'indicator';
+      const cleanName = name.trim() || 'Мой скрипт Pine v6';
+      const now = Date.now();
+      let savedObj: SavedPineScript = {
+        id: existingId || `my-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        name: cleanName,
+        code,
+        scriptType: detectedType,
+        updatedAt: now,
+      };
+      setSavedScripts((prev) => {
+        const exists = existingId && prev.some((s) => s.id === existingId);
+        if (exists) {
+          return prev.map((s) => (s.id === existingId ? savedObj : s));
+        }
+        return [savedObj, ...prev];
+      });
+      pushToast('Скрипт сохранён в «Мои скрипты»', cleanName, 'success');
+      return savedObj;
+    },
+    [pushToast]
+  );
+
+  const createBlankScript = useCallback(
+    (type: 'indicator' | 'strategy') => {
+      const idx = savedScripts.length + 1;
+      const name =
+        type === 'strategy' ? `Новая стратегия #${idx}` : `Новый индикатор #${idx}`;
+      const code =
+        type === 'strategy'
+          ? `//@version=6
+strategy("${name}", overlay=true, initial_capital=100000, default_qty_type=strategy.percent_of_equity, default_qty_value=20, commission_value=0.05)
+
+fastLen = input.int(10, "Быстрая EMA", minval=2, maxval=100)
+slowLen = input.int(26, "Медленная EMA", minval=5, maxval=200)
+
+fast = ta.ema(close, fastLen)
+slow = ta.ema(close, slowLen)
+
+if ta.crossover(fast, slow)
+    strategy.entry("Long", strategy.long)
+if ta.crossunder(fast, slow)
+    strategy.entry("Short", strategy.short)
+
+plot(fast, "EMA Быстрая", color=#2962ff, linewidth=2)
+plot(slow, "EMA Медленная", color=#ff9800, linewidth=2)`
+          : `//@version=6
+indicator("${name}", overlay=true)
+
+len = input.int(20, "Период EMA", minval=2, maxval=200)
+src = input.source(close, "Источник цены")
+
+ma = ta.ema(src, len)
+plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
+
+      const saved = saveScriptToLibrary(name, code);
+      addPineLayer(saved.name, saved.code, saved.id);
+    },
+    [savedScripts.length, saveScriptToLibrary, addPineLayer]
+  );
+
+  const renameSavedScript = useCallback((id: string, name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    setSavedScripts((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, name: clean, updatedAt: Date.now() } : s))
+    );
+    setPineLayers((prev) =>
+      prev.map((l) => (l.savedScriptId === id ? { ...l, name: clean } : l))
+    );
+  }, []);
+
+  const duplicateSavedScript = useCallback(
+    (id: string) => {
+      const src = savedScripts.find((s) => s.id === id);
+      if (!src) return;
+      saveScriptToLibrary(`${src.name} (копия)`, src.code);
+    },
+    [savedScripts, saveScriptToLibrary]
+  );
+
+  const deleteSavedScript = useCallback(
+    (id: string) => {
+      setSavedScripts((prev) => prev.filter((s) => s.id !== id));
+      pushToast('Скрипт удалён из библиотеки', undefined, 'info');
+    },
+    [pushToast]
   );
 
   const setPineInputOverride = useCallback((layerId: string, inputId: string, value: any) => {
@@ -1024,6 +1191,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatePineLayerCode,
         togglePineLayerVisible,
         removePineLayer,
+        reorderPineLayer,
+        duplicatePineLayer,
         setPineInputOverride,
         setPineInputOverridesBatch,
         resetPineInputOverrides,
@@ -1031,6 +1200,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         openScriptInPineLab,
         pineSettingsLayerId,
         setPineSettingsLayerId,
+        savedScripts,
+        saveScriptToLibrary,
+        createBlankScript,
+        renameSavedScript,
+        duplicateSavedScript,
+        deleteSavedScript,
         watchlists,
         activeWatchlistId,
         setActiveWatchlistId,

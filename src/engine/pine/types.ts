@@ -142,4 +142,13 @@ export interface PineScriptLayer {
   code: string;
   visible: boolean;
   inputOverrides: Record<string, any>;
+  savedScriptId?: string;
+}
+
+export interface SavedPineScript {
+  id: string;
+  name: string;
+  code: string;
+  scriptType: 'indicator' | 'strategy';
+  updatedAt: number;
 }

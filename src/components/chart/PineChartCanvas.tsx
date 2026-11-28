@@ -29,6 +29,9 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Layers,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { formatPrice, getShortTicker } from '../../utils/format';
@@ -74,6 +77,9 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
   // Interactive user price lines (Support/Resistance levels)
   const [placingHLine, setPlacingHLine] = useState(false);
   const [userLevels, setUserLevels] = useState<{ id: string; price: number }[]>([]);
+  const [legendExpanded, setLegendExpanded] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
 
   // Bar Replay playback state
   const [replayPlaying, setReplayPlaying] = useState(false);
@@ -492,40 +498,54 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
       />
 
       {/* Top-Left TradingView Authentic Legend & Pine Layers Stack */}
-      <div className="absolute top-2 left-2.5 z-10 pointer-events-none flex flex-col gap-1 max-w-[78%]">
+      <div className="absolute top-1.5 left-1.5 sm:top-2 sm:left-2.5 z-10 pointer-events-none flex flex-col gap-1 max-w-[82%] sm:max-w-[78%]">
         {/* Symbol + OHLCV Live Header */}
-        <div className="pointer-events-auto inline-flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-2 py-1 rounded bg-white/85 dark:bg-[#131722]/85 backdrop-blur-sm border border-[#e0e3eb]/80 dark:border-[#2a2e39]/80 text-[12px]">
+        <div className="pointer-events-auto inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2 py-1 rounded-lg bg-white/85 dark:bg-[#131722]/85 backdrop-blur-sm border border-[#e0e3eb]/80 dark:border-[#2a2e39]/80 text-[11px] sm:text-[12px]">
           <span className="font-bold text-[#131722] dark:text-[#f0f3fa]">{ticker}</span>
-          <span className="text-[11px] text-[#787b86]">
-            · {activePane.interval} · {exchange || 'MARKET'}
+          <span className="text-[10px] sm:text-[11px] text-[#787b86]">
+            · {activePane.interval}
+            <span className="hidden sm:inline"> · {exchange || 'MARKET'}</span>
           </span>
           {candlesSource && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#089981]/10 text-[#089981] font-semibold">
+            <span className="hidden md:inline-flex text-[10px] px-1.5 py-0.5 rounded bg-[#089981]/10 text-[#089981] font-semibold">
               ● {candlesSource}
             </span>
           )}
           {displayCandle && (
-            <div className="flex items-center gap-2 text-[11px] tabular-nums ml-1">
-              <span className="text-[#787b86]">
-                Откр <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.open)}</strong>
+            <div className="flex items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] tabular-nums">
+              <span className="hidden sm:inline text-[#787b86]">
+                O <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.open)}</strong>
+              </span>
+              <span className="hidden sm:inline text-[#787b86]">
+                H <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.high)}</strong>
+              </span>
+              <span className="hidden sm:inline text-[#787b86]">
+                L <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.low)}</strong>
               </span>
               <span className="text-[#787b86]">
-                Макс <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.high)}</strong>
-              </span>
-              <span className="text-[#787b86]">
-                Мин <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.low)}</strong>
-              </span>
-              <span className="text-[#787b86]">
-                Закр <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.close)}</strong>
+                <span className="hidden sm:inline">C </span>
+                <strong className={barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>{formatPrice(displayCandle.close)}</strong>
               </span>
               <span className={`font-semibold ${barChg >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}`}>
                 ({barChg >= 0 ? '+' : ''}{barChg.toFixed(2)}%)
               </span>
             </div>
           )}
+
+          {/* Collapsible Layers Pill Toggle */}
+          <button
+            onClick={() => setLegendExpanded((v) => !v)}
+            className="ml-0.5 px-1.5 py-0.5 rounded bg-[#2962ff]/12 text-[#2962ff] font-semibold text-[10px] inline-flex items-center gap-0.5"
+            title="Показать/скрыть список индикаторов"
+          >
+            <Layers className="w-3 h-3" />
+            {pineLayers.length}
+            {legendExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+          </button>
         </div>
 
         {/* Active Pine Script Indicator / Strategy Legend Rows */}
+        {legendExpanded && (
         <div className="flex flex-col gap-1">
           {pineLayers.map((layer) => {
             const res = pineResults[layer.id];
@@ -638,10 +658,11 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
             );
           })}
         </div>
+        )}
       </div>
 
       {/* Top-Right Compact Drawing & Refresh Pill */}
-      <div className="absolute top-2 right-16 z-10 flex items-center gap-1">
+      <div className="absolute top-1.5 right-12 sm:top-2 sm:right-16 z-10 flex items-center gap-1">
         <button
           onClick={() => setPlacingHLine((v) => !v)}
           title="Поставить горизонтальный уровень поддержки/сопротивления (кликните по графику)"
@@ -652,7 +673,7 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
           }`}
         >
           <Minus className="w-3.5 h-3.5" />
-          {placingHLine ? 'Кликните на цену…' : 'Уровень'}
+          <span className="hidden sm:inline">{placingHLine ? 'Кликните на цену…' : 'Уровень'}</span>
         </button>
         {userLevels.length > 0 && (
           <button

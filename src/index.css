@@ -45,7 +45,46 @@ html, body {
   color: var(--tv-text);
   font-family: -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif;
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+  -webkit-tap-highlight-color: transparent;
 }
+
+.h-dvh-screen {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+button, a, select, input {
+  touch-action: manipulation;
+}
+
+/* Authentic TradingView Pine Script® Editor Syntax Highlighting */
+.pine-editor-layer {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 13px;
+  line-height: 20px;
+  tab-size: 4;
+  white-space: pre;
+  word-wrap: normal;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
+  box-sizing: border-box;
+}
+
+.pine-tok-directive { color: #26a69a; font-weight: 600; }
+.pine-tok-comment   { color: #6a9955; font-style: italic; }
+.pine-tok-string    { color: #c3e88d; }
+.pine-tok-keyword   { color: #c792ea; font-weight: 600; }
+.pine-tok-namespace { color: #4fc3f7; }
+.pine-tok-builtin   { color: #ffcb6b; }
+.pine-tok-series    { color: #f07178; }
+.pine-tok-number    { color: #f78c6c; }
+.pine-tok-color     { color: #ff9800; font-weight: 600; }
+.pine-tok-op        { color: #89ddff; }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;

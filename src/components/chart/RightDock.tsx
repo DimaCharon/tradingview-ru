@@ -42,9 +42,15 @@ const FLAG_HEX: Record<FlagColor, string> = {
 
 interface RightDockProps {
   onOpenAlertModal: () => void;
+  mobileSheet?: boolean;
+  onCloseMobileSheet?: () => void;
 }
 
-export const RightDock: React.FC<RightDockProps> = ({ onOpenAlertModal }) => {
+export const RightDock: React.FC<RightDockProps> = ({
+  onOpenAlertModal,
+  mobileSheet = false,
+  onCloseMobileSheet,
+}) => {
   const {
     theme,
     quotes,
@@ -120,10 +126,22 @@ export const RightDock: React.FC<RightDockProps> = ({ onOpenAlertModal }) => {
   );
 
   return (
-    <div className="flex h-full shrink-0 border-l border-[#e0e3eb] dark:border-[#2a2e39] bg-white dark:bg-[#131722]">
+    <div
+      className={
+        mobileSheet
+          ? 'flex w-full h-full bg-white dark:bg-[#131722]'
+          : 'hidden md:flex h-full shrink-0 border-l border-[#e0e3eb] dark:border-[#2a2e39] bg-white dark:bg-[#131722]'
+      }
+    >
       {/* Active Collapsible Panel */}
-      {activeTab && (
-        <div className="w-[300px] sm:w-[320px] h-full flex flex-col border-r border-[#e0e3eb] dark:border-[#2a2e39] overflow-hidden">
+      {(activeTab || mobileSheet) && (
+        <div
+          className={
+            mobileSheet
+              ? 'flex-1 min-w-0 h-full flex flex-col border-r border-[#e0e3eb] dark:border-[#2a2e39] overflow-hidden'
+              : 'w-[285px] lg:w-[310px] h-full flex flex-col border-r border-[#e0e3eb] dark:border-[#2a2e39] overflow-hidden'
+          }
+        >
           {/* WATCHLIST TAB */}
           {activeTab === 'watchlist' && (
             <>
@@ -145,7 +163,7 @@ export const RightDock: React.FC<RightDockProps> = ({ onOpenAlertModal }) => {
                     <Plus className="w-4 h-4" />
                   </button>
                   <button
-                    onClick={() => setActiveTab(null)}
+                    onClick={() => (mobileSheet ? onCloseMobileSheet?.() : setActiveTab(null))}
                     className="p-1 rounded hover:bg-[#f0f3fa] dark:hover:bg-[#2a2e39] text-[#787b86]"
                   >
                     <X className="w-3.5 h-3.5" />

@@ -1,4 +1,12 @@
 import React, { useState, useRef } from 'react';
+import {
+  CandlestickChart,
+  Layers,
+  Code2,
+  BarChart2,
+  List,
+  X,
+} from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ChartTopBar } from '../components/chart/ChartTopBar';
 import { RightDock } from '../components/chart/RightDock';
@@ -18,13 +26,20 @@ export const ChartPage: React.FC = () => {
     activePaneIndex,
     setActivePaneIndex,
     chartEngineMode,
+    pineLayers,
     setActivePineLayerId,
   } = useApp();
 
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
   const [alertOpen, setAlertOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [requestedTab, setRequestedTab] = useState<{ tab: BottomTab; ts: number } | null>(null);
+  const [mobileDockOpen, setMobileDockOpen] = useState(false);
+  const [mobileActiveNav, setMobileActiveNav] = useState<'chart' | 'pine' | 'tester'>('chart');
+  const [requestedTab, setRequestedTab] = useState<{
+    tab: BottomTab;
+    ts: number;
+    fullscreen?: boolean;
+  } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const visibleCount = chartLayout === '1' ? 1 : chartLayout === '4' ? 4 : 2;
@@ -49,10 +64,21 @@ export const ChartPage: React.FC = () => {
     }
   };
 
+  const openPineEditorFor = (layerId?: string, mobileFullscreen = false) => {
+    if (layerId) setActivePineLayerId(layerId);
+    setMobileActiveNav('pine');
+    setRequestedTab({ tab: 'pine', ts: Date.now(), fullscreen: mobileFullscreen });
+  };
+
+  const openTesterPanel = (mobileFullscreen = false) => {
+    setMobileActiveNav('tester');
+    setRequestedTab({ tab: 'tester', ts: Date.now(), fullscreen: mobileFullscreen });
+  };
+
   return (
     <div
       ref={containerRef}
-      className="h-screen w-screen overflow-hidden flex flex-col bg-[#f0f3fa] dark:bg-[#0f1117] text-[#131722] dark:text-[#d1d4dc]"
+      className="h-dvh-screen w-screen overflow-hidden flex flex-col bg-[#f0f3fa] dark:bg-[#0f1117] text-[#131722] dark:text-[#d1d4dc]"
     >
       {/* Top Supercharts Bar */}
       <ChartTopBar
@@ -68,13 +94,10 @@ export const ChartPage: React.FC = () => {
           {chartEngineMode === 'pine' ? (
             <div className="flex-1 min-h-0 w-full relative">
               <PineChartCanvas
-                onOpenPineEditor={(layerId) => {
-                  setActivePineLayerId(layerId);
-                  setRequestedTab({ tab: 'pine', ts: Date.now() });
-                }}
-                onOpenStrategyTester={() => {
-                  setRequestedTab({ tab: 'tester', ts: Date.now() });
-                }}
+                onOpenPineEditor={(layerId) =>
+                  openPineEditorFor(layerId, window.innerWidth < 768)
+                }
+                onOpenStrategyTester={() => openTesterPanel(window.innerWidth < 768)}
               />
             </div>
           ) : (
@@ -144,16 +167,122 @@ export const ChartPage: React.FC = () => {
             </div>
           )}
 
-          {/* Bottom Drawer (Pine v6 IDE, Real Strategy Tester + Optimizer, Paper Trading, Screener) */}
-          <BottomDrawer requestedTab={requestedTab} />
+          {/* Bottom Drawer (Desktop bottom panel + Fullscreen mobile Pine IDE / Strategy Tester sheet) */}
+          <BottomDrawer
+            requestedTab={requestedTab}
+            onOpenIndicatorsManager={() => setIndicatorsOpen(true)}
+            onCloseMobileSheet={() => setMobileActiveNav('chart')}
+          />
         </div>
 
-        {/* Right Dock (Watchlist, Details, Alerts, News, Hotlists, Calendar, Ideas, Calc) */}
+        {/* Desktop Right Dock */}
         <RightDock onOpenAlertModal={() => setAlertOpen(true)} />
       </div>
 
+      {/* TradingView Mobile App Bottom Navigation Bar (< md) */}
+      <nav className="md:hidden shrink-0 border-t border-[#e0e3eb] dark:border-[#2a2e39] bg-white dark:bg-[#131722] pb-safe z-30">
+        <div className="grid grid-cols-5 h-[52px]">
+          <button
+            onClick={() => {
+              setMobileActiveNav('chart');
+              setMobileDockOpen(false);
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+              mobileActiveNav === 'chart' && !mobileDockOpen
+                ? 'text-[#2962ff]'
+                : 'text-[#787b86]'
+            }`}
+          >
+            <CandlestickChart className="w-5 h-5" />
+            <span>График</span>
+          </button>
+
+          <button
+            onClick={() => setIndicatorsOpen(true)}
+            className="flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold text-[#787b86] active:text-[#2962ff] relative"
+          >
+            <div className="relative">
+              <Layers className="w-5 h-5" />
+              <span className="absolute -top-1 -right-2.5 px-1 rounded-full bg-[#2962ff] text-white text-[9px] font-bold">
+                {pineLayers.length}
+              </span>
+            </div>
+            <span>Индикаторы</span>
+          </button>
+
+          <button
+            onClick={() => openPineEditorFor(undefined, true)}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+              mobileActiveNav === 'pine' ? 'text-[#2962ff]' : 'text-[#787b86]'
+            }`}
+          >
+            <Code2 className="w-5 h-5" />
+            <span>Pine IDE</span>
+          </button>
+
+          <button
+            onClick={() => openTesterPanel(true)}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+              mobileActiveNav === 'tester' ? 'text-[#2962ff]' : 'text-[#787b86]'
+            }`}
+          >
+            <BarChart2 className="w-5 h-5" />
+            <span>Тестер</span>
+          </button>
+
+          <button
+            onClick={() => setMobileDockOpen(true)}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
+              mobileDockOpen ? 'text-[#2962ff]' : 'text-[#787b86]'
+            }`}
+          >
+            <List className="w-5 h-5" />
+            <span>Котировки</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Mobile Slide-Over RightDock Sheet */}
+      {mobileDockOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-50 bg-black/55 flex flex-col justify-end"
+          onClick={() => setMobileDockOpen(false)}
+        >
+          <div
+            className="w-full h-[88dvh] rounded-t-2xl overflow-hidden bg-white dark:bg-[#131722] border-t border-[#e0e3eb] dark:border-[#2a2e39] flex flex-col pb-safe"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-3 py-2 border-b border-[#e0e3eb] dark:border-[#2a2e39] flex items-center justify-between shrink-0">
+              <span className="text-xs font-bold">Котировки, Новости, Оповещения и Инструменты</span>
+              <button
+                onClick={() => setMobileDockOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-[#f0f3fa] dark:hover:bg-[#2a2e39]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0">
+              <RightDock
+                onOpenAlertModal={() => {
+                  setMobileDockOpen(false);
+                  setAlertOpen(true);
+                }}
+                mobileSheet
+                onCloseMobileSheet={() => setMobileDockOpen(false)}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Supercharts Modals */}
-      <IndicatorsModal open={indicatorsOpen} onClose={() => setIndicatorsOpen(false)} />
+      <IndicatorsModal
+        open={indicatorsOpen}
+        onClose={() => setIndicatorsOpen(false)}
+        onEditLayerCode={(layerId) =>
+          openPineEditorFor(layerId || undefined, window.innerWidth < 768)
+        }
+      />
       <AlertModal open={alertOpen} onClose={() => setAlertOpen(false)} />
       <PineInputsModal />
     </div>

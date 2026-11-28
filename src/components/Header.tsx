@@ -319,10 +319,11 @@ export const Header: React.FC = () => {
           {/* Quick Supercharts pill on non-chart pages */}
           <button
             onClick={() => go('/chart')}
-            className="hidden md:inline-flex items-center gap-1.5 h-[34px] px-3.5 rounded-full text-[13px] font-semibold bg-[#f0f3fa] dark:bg-[#1e222d] hover:bg-[#2962ff] hover:text-white text-[#131722] dark:text-[#d1d4dc] transition-colors"
+            className="inline-flex items-center gap-1.5 h-[32px] sm:h-[34px] px-3 sm:px-3.5 rounded-full text-[12px] sm:text-[13px] font-semibold bg-[#2962ff] text-white md:bg-[#f0f3fa] md:dark:bg-[#1e222d] md:hover:bg-[#2962ff] md:hover:text-white md:text-[#131722] md:dark:text-[#d1d4dc] transition-colors"
           >
-            <LineChart className="w-4 h-4" />
-            Суперграфики
+            <LineChart className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            <span className="hidden sm:inline">Суперграфики</span>
+            <span className="sm:hidden">График</span>
           </button>
 
           {/* Mobile Search icon */}
@@ -435,7 +436,7 @@ export const Header: React.FC = () => {
 
       {/* Mobile Drawer */}
       {mobileOpen && (
-        <div className="xl:hidden bg-white dark:bg-[#131722] border-b border-[#e0e3eb] dark:border-[#2a2e39] px-4 py-3 space-y-1 shadow-xl">
+        <div className="xl:hidden bg-white dark:bg-[#131722] border-b border-[#e0e3eb] dark:border-[#2a2e39] px-4 py-3 space-y-1 shadow-xl max-h-[82dvh] overflow-y-auto pb-safe">
           {[
             { label: 'Главная', to: '/' },
             { label: 'Суперграфики (Live)', to: '/chart' },

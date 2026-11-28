@@ -5,9 +5,18 @@ import { PINE_LAB_TEMPLATES } from '../engine/pine/templates';
 import { useApp } from '../context/AppContext';
 
 export const ScriptsPage: React.FC = () => {
-  const { openScriptInPineLab, pushToast } = useApp();
+  const { openScriptInPineLab, savedScripts, pushToast } = useApp();
 
   const allScripts = [
+    ...savedScripts.map((s) => ({
+      id: s.id,
+      title: `★ ${s.name}`,
+      author: 'Мои скрипты',
+      type: s.scriptType === 'strategy' ? 'Моя стратегия' : 'Мой индикатор',
+      likes: 0,
+      description: `Сохранён ${new Date(s.updatedAt).toLocaleString('ru-RU')} — готов к редактированию в Pine IDE.`,
+      code: s.code,
+    })),
     ...PINE_LAB_TEMPLATES.map((t) => ({
       id: t.id,
       title: t.name,

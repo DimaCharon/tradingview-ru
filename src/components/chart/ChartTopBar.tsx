@@ -68,6 +68,7 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
   } = useApp();
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [tfOpen, setTfOpen] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -76,6 +77,7 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
     const close = (e: MouseEvent) => {
       if (barRef.current && !barRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
+        setTfOpen(false);
         setStyleOpen(false);
         setLayoutOpen(false);
       }
@@ -204,8 +206,44 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
 
         <div className="h-5 w-[1px] bg-[#e0e3eb] dark:bg-[#2a2e39] mx-0.5 shrink-0" />
 
-        {/* Timeframe pills */}
-        <div className="flex items-center gap-0.5 shrink-0">
+        {/* Mobile Compact Timeframe Dropdown (< md) */}
+        <div className="relative md:hidden shrink-0">
+          <button
+            onClick={() => setTfOpen((v) => !v)}
+            className="h-7 px-2 rounded bg-[#2962ff]/12 text-[#2962ff] text-[12px] font-bold flex items-center gap-0.5"
+            title="Выбрать таймфрейм"
+          >
+            {CHART_INTERVALS.find((t) => t.value === activePane.interval)?.label ||
+              activePane.interval}
+            <ChevronDown className="w-3 h-3" />
+          </button>
+          {tfOpen && (
+            <div className="fixed left-12 top-[44px] w-[200px] bg-white dark:bg-[#1e222d] border border-[#e0e3eb] dark:border-[#2a2e39] rounded-xl shadow-2xl p-2 z-50 grid grid-cols-3 gap-1">
+              {CHART_INTERVALS.map((tf) => {
+                const active = activePane.interval === tf.value;
+                return (
+                  <button
+                    key={tf.value}
+                    onClick={() => {
+                      updateActivePane({ interval: tf.value });
+                      setTfOpen(false);
+                    }}
+                    className={`h-8 rounded-lg text-[12px] font-semibold ${
+                      active
+                        ? 'bg-[#2962ff] text-white'
+                        : 'hover:bg-[#f0f3fa] dark:hover:bg-[#2a2e39]'
+                    }`}
+                  >
+                    {tf.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Desktop Timeframe pills (md+) */}
+        <div className="hidden md:flex items-center gap-0.5 shrink-0">
           {CHART_INTERVALS.map((tf) => {
             const active = activePane.interval === tf.value;
             return (
@@ -329,7 +367,8 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
             }`}
           >
             <Cpu className="w-3.5 h-3.5" />
-            <span>Pine Studio</span>
+            <span className="hidden sm:inline">Pine Studio</span>
+            <span className="sm:hidden">Pine</span>
           </button>
           <button
             onClick={() => setChartEngineMode('tv-embed')}
@@ -340,7 +379,8 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
             }`}
           >
             <Globe className="w-3.5 h-3.5" />
-            <span>Виджет TV</span>
+            <span className="hidden sm:inline">Виджет TV</span>
+            <span className="sm:hidden">TV</span>
           </button>
         </div>
       </div>
