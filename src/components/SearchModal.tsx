@@ -4,6 +4,7 @@ import { useApp } from '../context/AppContext';
 import { CATALOG_SYMBOLS } from '../data/catalog';
 import { SearchSymbolItem } from '../types/market';
 import { SymbolLogo } from './SymbolLogo';
+import { searchSymbolsSmart } from '../utils/clientData';
 
 const SEARCH_TABS = [
   { id: 'all', label: 'Все' },
@@ -90,12 +91,9 @@ export const SearchModal: React.FC = () => {
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
-        const params = new URLSearchParams({ q: trimmed });
-        if (activeType !== 'all') params.set('type', activeType);
-        const resp = await fetch(`/api/search?${params.toString()}`, { signal: controller.signal });
-        const data = await resp.json();
-        if (Array.isArray(data.symbols) && data.symbols.length > 0) {
-          setResults(data.symbols);
+        const found = await searchSymbolsSmart(trimmed, activeType, controller.signal);
+        if (Array.isArray(found) && found.length > 0) {
+          setResults(found);
         } else {
           const low = trimmed.toLowerCase();
           setResults(

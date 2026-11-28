@@ -5,6 +5,7 @@ import { TradingViewWidget } from '../components/TradingViewWidget';
 import { SymbolLogo } from '../components/SymbolLogo';
 import { QuoteData } from '../types/market';
 import { formatPrice, formatPercent, formatCompact, getTechRating } from '../utils/format';
+import { fetchScannerSmart } from '../utils/clientData';
 
 type ScreenerTab = 'america' | 'russia' | 'crypto' | 'forex' | 'crypto_mkt';
 
@@ -29,11 +30,13 @@ export const ScreenerPage: React.FC = () => {
     const load = async () => {
       setRuLoading(true);
       try {
-        const q = new URLSearchParams({ market: 'russia', sort: ruSort, limit: '60' });
-        if (ruSearch.trim()) q.set('search', ruSearch.trim());
-        const r = await fetch(`/api/scanner?${q.toString()}`);
-        const d = await r.json();
-        if (!stop) setRuRows(d.rows || []);
+        const list = await fetchScannerSmart({
+          market: 'russia',
+          sort: ruSort,
+          limit: 60,
+          search: ruSearch.trim(),
+        });
+        if (!stop) setRuRows(list || []);
       } catch {
         if (!stop) setRuRows([]);
       } finally {

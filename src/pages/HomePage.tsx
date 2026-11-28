@@ -18,6 +18,7 @@ import { CATALOG_SYMBOLS, FEATURED_IPOS } from '../data/catalog';
 import { PINE_SCRIPTS } from '../data/ideas';
 import { BROKERS_LIST } from '../data/brokers';
 import { QuoteData } from '../types/market';
+import { fetchScannerSmart } from '../utils/clientData';
 import { formatPrice, formatPercent, getShortTicker, getWidgetChartSymbol } from '../utils/format';
 
 type SummaryTab = 'indices' | 'stocks-ru' | 'stocks-us' | 'crypto' | 'futures' | 'forex';
@@ -65,15 +66,15 @@ export const HomePage: React.FC = () => {
     const loadMovers = async () => {
       try {
         const [a, g, l, v] = await Promise.all([
-          fetch('/api/scanner?market=russia&sort=volume&limit=6').then((r) => r.json()),
-          fetch('/api/scanner?market=russia&sort=gainers&limit=6').then((r) => r.json()),
-          fetch('/api/scanner?market=russia&sort=losers&limit=6').then((r) => r.json()),
-          fetch('/api/scanner?market=russia&sort=volatile&limit=6').then((r) => r.json()),
+          fetchScannerSmart({ market: 'russia', sort: 'volume', limit: 6 }),
+          fetchScannerSmart({ market: 'russia', sort: 'gainers', limit: 6 }),
+          fetchScannerSmart({ market: 'russia', sort: 'losers', limit: 6 }),
+          fetchScannerSmart({ market: 'russia', sort: 'volatile', limit: 6 }),
         ]);
-        if (a?.rows?.length) setRuActive(a.rows);
-        if (g?.rows?.length) setRuGainers(g.rows);
-        if (l?.rows?.length) setRuLosers(l.rows);
-        if (v?.rows?.length) setRuVolatile(v.rows);
+        if (a?.length) setRuActive(a);
+        if (g?.length) setRuGainers(g);
+        if (l?.length) setRuLosers(l);
+        if (v?.length) setRuVolatile(v);
       } catch {
         // Fallback to catalog
       }

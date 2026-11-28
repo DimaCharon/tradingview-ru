@@ -5,6 +5,7 @@ import { TradingViewWidget } from '../components/TradingViewWidget';
 import { SymbolLogo } from '../components/SymbolLogo';
 import { QuoteData } from '../types/market';
 import { formatPrice, formatPercent, formatCompact, getTechRating } from '../utils/format';
+import { fetchScannerSmart } from '../utils/clientData';
 
 type MarketTab = 'overview' | 'russia' | 'america' | 'crypto' | 'forex' | 'futures';
 
@@ -28,15 +29,13 @@ export const MarketsPage: React.FC = () => {
     const load = async () => {
       setLoading(true);
       try {
-        const params = new URLSearchParams({
+        const list = await fetchScannerSmart({
           market: tab,
           sort,
-          limit: '45',
+          limit: 45,
+          search: search.trim(),
         });
-        if (search.trim()) params.set('search', search.trim());
-        const r = await fetch(`/api/scanner?${params.toString()}`);
-        const d = await r.json();
-        if (!cancelled) setRows(d.rows || []);
+        if (!cancelled) setRows(list || []);
       } catch {
         if (!cancelled) setRows([]);
       } finally {

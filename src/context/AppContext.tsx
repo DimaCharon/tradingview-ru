@@ -21,6 +21,30 @@ import {
 import { executePineScript } from '../engine/pine/runtime';
 import { applyInputsToPineCode } from '../engine/pine/validator';
 import { PINE_LAB_TEMPLATES } from '../engine/pine/templates';
+import {
+  fetchCandlesSmart,
+  fetchQuotesSmart,
+  isStaticHosting,
+} from '../utils/clientData';
+
+function readRouteFromLocation(): { pathname: string; search: string } {
+  if (typeof window === 'undefined') return { pathname: '/', search: '' };
+  if (isStaticHosting()) {
+    const rawHash = window.location.hash.replace(/^#/, '');
+    if (rawHash) {
+      const [p, q] = rawHash.split('?');
+      return { pathname: p.startsWith('/') ? p : `/${p}`, search: q ? `?${q}` : '' };
+    }
+    // Strip repo subpath like /tradingview-ru or /tradingview-ru/
+    const parts = window.location.pathname.split('/').filter(Boolean);
+    const known = new Set(['chart', 'markets', 'screener', 'heatmap', 'calendar', 'ideas', 'scripts', 'brokers', 'pricing', 'symbols']);
+    if (parts.length >= 2 && known.has(parts[1])) {
+      return { pathname: '/' + parts.slice(1).join('/'), search: window.location.search || '' };
+    }
+    return { pathname: '/', search: window.location.search || '' };
+  }
+  return { pathname: window.location.pathname || '/', search: window.location.search || '' };
+}
 
 interface ToastItem {
   id: string;
@@ -161,10 +185,7 @@ const DEFAULT_PANES: ChartPaneConfig[] = [
 ];
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [urlState, setUrlState] = useState(() => ({
-    pathname: window.location.pathname || '/',
-    search: window.location.search || '',
-  }));
+  const [urlState, setUrlState] = useState(() => readRouteFromLocation());
 
   const [theme, setThemeState] = useState<'dark' | 'light'>(() => loadLS('tv_ru_theme', 'light'));
   const [quotes, setQuotes] = useState<Record<string, QuoteData>>(() => {
@@ -318,13 +339,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => { localStorage.setItem('tv_ru_ideas', JSON.stringify(ideas)); }, [ideas]);
   useEffect(() => { localStorage.setItem('tv_ru_user', JSON.stringify(user)); }, [user]);
 
-  // Router sync
+  // Router sync (supports both standard History API & GitHub Pages hash routing)
   useEffect(() => {
-    const onPop = () => {
-      setUrlState({ pathname: window.location.pathname || '/', search: window.location.search || '' });
+    const onRouteChange = () => {
+      setUrlState(readRouteFromLocation());
     };
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('hashchange', onRouteChange);
+    return () => {
+      window.removeEventListener('popstate', onRouteChange);
+      window.removeEventListener('hashchange', onRouteChange);
+    };
   }, []);
 
   // Global Ctrl+K shortcut for TradingView symbol search
@@ -349,9 +374,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const searchParams = useMemo(() => new URLSearchParams(urlState.search), [urlState.search]);
 
   const navigate = useCallback((to: string) => {
-    const [pathPart, queryPart] = to.split('?');
+    const normalized = to.startsWith('/') ? to : `/${to}`;
+    const [pathPart, queryPart] = normalized.split('?');
     const nextSearch = queryPart ? `?${queryPart}` : '';
-    window.history.pushState({}, '', to);
+    if (isStaticHosting()) {
+      window.location.hash = `#${normalized}`;
+    } else {
+      window.history.pushState({}, '', normalized);
+    }
     setUrlState({ pathname: pathPart || '/', search: nextSearch });
     if (!pathPart.startsWith('/chart')) {
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -434,17 +464,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...extraSymbols,
     ]);
     try {
-      const resp = await fetch('/api/quotes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbols: Array.from(allSyms) }),
-      });
-      if (!resp.ok) return;
-      const data = await resp.json();
-      if (data?.quotes && Object.keys(data.quotes).length > 0) {
+      const liveQuotes = await fetchQuotesSmart(Array.from(allSyms));
+      if (liveQuotes && Object.keys(liveQuotes).length > 0) {
         setQuotes((prev) => {
           const merged = { ...prev };
-          for (const [k, q] of Object.entries<QuoteData>(data.quotes)) {
+          for (const [k, q] of Object.entries<QuoteData>(liveQuotes)) {
             const cat = SYMBOL_LOOKUP[k];
             merged[k] = {
               ...prev[k],
@@ -817,15 +841,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const iv = activePane.interval;
     setCandlesLoading(true);
     try {
-      const resp = await fetch(
-        `/api/candles?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(iv)}`
-      );
-      if (resp.ok) {
-        const data = await resp.json();
-        setCandles(Array.isArray(data.candles) ? data.candles : []);
-        setCandlesSource(data.source || '');
-        setBarReplayIndex(null);
-      }
+      const fallbackP = quotes[sym]?.close || SYMBOL_LOOKUP[sym]?.fallbackPrice || 100;
+      const data = await fetchCandlesSmart(sym, iv, fallbackP);
+      setCandles(Array.isArray(data.candles) ? data.candles : []);
+      setCandlesSource(data.source || '');
+      setBarReplayIndex(null);
     } catch {
       // keep existing candles on transient error
     } finally {
