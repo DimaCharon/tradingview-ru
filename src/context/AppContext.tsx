@@ -1,0 +1,1062 @@
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  QuoteData,
+  WatchlistGroup,
+  FlagColor,
+  PriceAlert,
+  PaperPosition,
+  PaperOrder,
+  CommunityIdea,
+  ChartLayoutMode,
+  ChartPaneConfig,
+  UserProfile,
+} from '../types/market';
+import { CATALOG_SYMBOLS, DEFAULT_WATCHLISTS, SYMBOL_LOOKUP } from '../data/catalog';
+import { INITIAL_IDEAS } from '../data/ideas';
+import {
+  OHLCVCandle,
+  PineExecutionResult,
+  PineScriptLayer,
+} from '../engine/pine/types';
+import { executePineScript } from '../engine/pine/runtime';
+import { applyInputsToPineCode } from '../engine/pine/validator';
+import { PINE_LAB_TEMPLATES } from '../engine/pine/templates';
+
+interface ToastItem {
+  id: string;
+  title: string;
+  message?: string;
+  type?: 'info' | 'success' | 'danger' | 'alert';
+}
+
+interface AppContextValue {
+  // Navigation
+  pathname: string;
+  searchParams: URLSearchParams;
+  navigate: (to: string) => void;
+  openChart: (symbol: string) => void;
+  openSymbolPage: (symbol: string) => void;
+
+  // Theme
+  theme: 'dark' | 'light';
+  toggleTheme: () => void;
+  setTheme: (t: 'dark' | 'light') => void;
+
+  // Live Quotes
+  quotes: Record<string, QuoteData>;
+  getPrice: (fullSymbol: string) => number;
+  refreshQuotes: (extraSymbols?: string[]) => Promise<void>;
+
+  // Multi-Chart Workspace
+  chartLayout: ChartLayoutMode;
+  setChartLayout: (m: ChartLayoutMode) => void;
+  chartPanes: ChartPaneConfig[];
+  activePaneIndex: number;
+  setActivePaneIndex: (i: number) => void;
+  activePane: ChartPaneConfig;
+  updateActivePane: (patch: Partial<ChartPaneConfig>) => void;
+  addStudyToActivePane: (studyId: string) => void;
+  removeStudyFromActivePane: (studyId: string) => void;
+
+  // Pine Script Studio & Real OHLCV Engine
+  chartEngineMode: 'pine' | 'tv-embed';
+  setChartEngineMode: (m: 'pine' | 'tv-embed') => void;
+  candles: OHLCVCandle[];
+  visibleCandles: OHLCVCandle[];
+  candlesSource: string;
+  candlesLoading: boolean;
+  reloadCandles: () => Promise<void>;
+  barReplayIndex: number | null;
+  setBarReplayIndex: React.Dispatch<React.SetStateAction<number | null>>;
+  pineLayers: PineScriptLayer[];
+  activePineLayerId: string;
+  setActivePineLayerId: (id: string) => void;
+  pineResults: Record<string, PineExecutionResult>;
+  addPineLayer: (name: string, code: string) => string;
+  updatePineLayerCode: (id: string, code: string, name?: string) => void;
+  togglePineLayerVisible: (id: string) => void;
+  removePineLayer: (id: string) => void;
+  setPineInputOverride: (layerId: string, inputId: string, value: any) => void;
+  setPineInputOverridesBatch: (layerId: string, overrides: Record<string, any>) => void;
+  resetPineInputOverrides: (layerId: string) => void;
+  commitPineInputsToCode: (layerId: string) => void;
+  openScriptInPineLab: (name: string, code: string, symbol?: string) => void;
+  pineSettingsLayerId: string | null;
+  setPineSettingsLayerId: (id: string | null) => void;
+
+  // Watchlists
+  watchlists: WatchlistGroup[];
+  activeWatchlistId: string;
+  setActiveWatchlistId: (id: string) => void;
+  addSymbolToWatchlist: (fullSymbol: string) => void;
+  removeSymbolFromWatchlist: (fullSymbol: string) => void;
+  cycleSymbolFlag: (fullSymbol: string) => void;
+  createWatchlist: (name: string) => void;
+
+  // Alerts
+  alerts: PriceAlert[];
+  addAlert: (alert: Omit<PriceAlert, 'id' | 'createdAt' | 'triggered'>) => void;
+  deleteAlert: (id: string) => void;
+  toggleAlert: (id: string) => void;
+
+  // Paper Trading
+  paperBalance: number;
+  paperPositions: PaperPosition[];
+  paperOrders: PaperOrder[];
+  placePaperOrder: (params: {
+    symbol: string;
+    side: 'buy' | 'sell';
+    orderType: 'market' | 'limit' | 'stop';
+    qty: number;
+    limitPrice?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+  }) => void;
+  closePaperPosition: (id: string) => void;
+  cancelPaperOrder: (id: string) => void;
+  resetPaperAccount: () => void;
+
+  // Community Ideas
+  ideas: CommunityIdea[];
+  toggleIdeaLike: (id: string) => void;
+  addIdeaComment: (ideaId: string, text: string) => void;
+  publishIdea: (idea: Omit<CommunityIdea, 'id' | 'publishedAt' | 'likes' | 'comments'>) => void;
+
+  // Modals & User
+  user: UserProfile;
+  loginDemo: (username: string, email: string) => void;
+  logout: () => void;
+  searchOpen: boolean;
+  setSearchOpen: (v: boolean) => void;
+  searchTargetMode: 'chart' | 'symbol' | 'watchlist' | 'compare';
+  openSearchModal: (mode?: 'chart' | 'symbol' | 'watchlist' | 'compare') => void;
+  authOpen: boolean;
+  setAuthOpen: (v: boolean) => void;
+  publishIdeaOpen: boolean;
+  setPublishIdeaOpen: (v: boolean) => void;
+  selectedIdea: CommunityIdea | null;
+  setSelectedIdea: (idea: CommunityIdea | null) => void;
+  toasts: ToastItem[];
+  pushToast: (title: string, message?: string, type?: ToastItem['type']) => void;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+function loadLS<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const FLAG_CYCLE: FlagColor[] = ['none', 'red', 'blue', 'green', 'orange', 'purple'];
+
+const DEFAULT_PANES: ChartPaneConfig[] = [
+  { id: 'pane-0', symbol: 'BINANCE:BTCUSDT', interval: '60', style: '1', studies: [], compareSymbols: [] },
+  { id: 'pane-1', symbol: 'NASDAQ:NVDA', interval: 'D', style: '1', studies: [], compareSymbols: [] },
+  { id: 'pane-2', symbol: 'FX_IDC:USDRUB', interval: 'D', style: '1', studies: [], compareSymbols: [] },
+  { id: 'pane-3', symbol: 'TVC:GOLD', interval: '240', style: '1', studies: [], compareSymbols: [] },
+];
+
+export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [urlState, setUrlState] = useState(() => ({
+    pathname: window.location.pathname || '/',
+    search: window.location.search || '',
+  }));
+
+  const [theme, setThemeState] = useState<'dark' | 'light'>(() => loadLS('tv_ru_theme', 'light'));
+  const [quotes, setQuotes] = useState<Record<string, QuoteData>>(() => {
+    const initial: Record<string, QuoteData> = {};
+    for (const s of CATALOG_SYMBOLS) {
+      initial[s.fullSymbol] = {
+        fullSymbol: s.fullSymbol,
+        symbol: s.symbol,
+        description: s.nameRu,
+        logoid: s.logoid,
+        baseLogoid: s.baseLogoid,
+        currencyLogoid: s.currencyLogoid,
+        close: s.fallbackPrice,
+        change: s.fallbackChange,
+        changeAbs: (s.fallbackPrice * s.fallbackChange) / 100,
+        volume: null,
+        currency: s.currency,
+        exchange: s.exchange,
+      };
+    }
+    return initial;
+  });
+
+  const [chartLayout, setChartLayout] = useState<ChartLayoutMode>(() => loadLS('tv_ru_layout', '1'));
+  const [chartPanes, setChartPanes] = useState<ChartPaneConfig[]>(() => loadLS('tv_ru_panes', DEFAULT_PANES));
+  const [activePaneIndex, setActivePaneIndex] = useState(0);
+
+  const [watchlists, setWatchlists] = useState<WatchlistGroup[]>(() => loadLS('tv_ru_watchlists', DEFAULT_WATCHLISTS));
+  const [activeWatchlistId, setActiveWatchlistId] = useState<string>(() => loadLS('tv_ru_active_wl', 'main'));
+
+  const [alerts, setAlerts] = useState<PriceAlert[]>(() =>
+    loadLS('tv_ru_alerts', [
+      {
+        id: 'al-1',
+        symbol: 'RUS:SBER',
+        condition: 'crossing_up',
+        targetPrice: 295,
+        message: 'Сбербанк пробил 295 ₽ — проверить пробой сопротивления',
+        active: true,
+        triggered: false,
+        createdAt: 'Сегодня, 10:15',
+      },
+      {
+        id: 'al-2',
+        symbol: 'BINANCE:BTCUSDT',
+        condition: 'crossing_down',
+        targetPrice: 58000,
+        message: 'BTC тест зоны ликвидности $58,000',
+        active: true,
+        triggered: false,
+        createdAt: 'Сегодня, 09:30',
+      },
+    ])
+  );
+
+  const [paperBalance, setPaperBalance] = useState<number>(() => loadLS('tv_ru_paper_bal', 100000));
+  const [paperPositions, setPaperPositions] = useState<PaperPosition[]>(() =>
+    loadLS('tv_ru_paper_pos', [
+      {
+        id: 'pos-demo-1',
+        symbol: 'NASDAQ:NVDA',
+        side: 'buy',
+        qty: 50,
+        entryPrice: 146.2,
+        stopLoss: 138,
+        takeProfit: 165,
+        openedAt: 'Вчера, 16:40',
+      },
+      {
+        id: 'pos-demo-2',
+        symbol: 'BINANCE:BTCUSDT',
+        side: 'buy',
+        qty: 0.25,
+        entryPrice: 59840,
+        stopLoss: 57500,
+        takeProfit: 64500,
+        openedAt: 'Сегодня, 08:12',
+      },
+    ])
+  );
+  const [paperOrders, setPaperOrders] = useState<PaperOrder[]>(() =>
+    loadLS('tv_ru_paper_ord', [
+      {
+        id: 'ord-demo-1',
+        symbol: 'NASDAQ:NVDA',
+        side: 'buy',
+        orderType: 'market',
+        qty: 50,
+        price: 146.2,
+        status: 'filled',
+        createdAt: 'Вчера, 16:40',
+      },
+      {
+        id: 'ord-demo-2',
+        symbol: 'BINANCE:BTCUSDT',
+        side: 'buy',
+        orderType: 'market',
+        qty: 0.25,
+        price: 59840,
+        status: 'filled',
+        createdAt: 'Сегодня, 08:12',
+      },
+    ])
+  );
+
+  const [ideas, setIdeas] = useState<CommunityIdea[]>(() => loadLS('tv_ru_ideas', INITIAL_IDEAS));
+  const [user, setUser] = useState<UserProfile>(() =>
+    loadLS('tv_ru_user', {
+      loggedIn: false,
+      username: 'Trader_RU',
+      email: 'trader@example.ru',
+      plan: 'Basic',
+    })
+  );
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchTargetMode, setSearchTargetMode] = useState<'chart' | 'symbol' | 'watchlist' | 'compare'>('chart');
+  const [authOpen, setAuthOpen] = useState(false);
+  const [publishIdeaOpen, setPublishIdeaOpen] = useState(false);
+  const [selectedIdea, setSelectedIdea] = useState<CommunityIdea | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const pushToast = useCallback((title: string, message?: string, type: ToastItem['type'] = 'info') => {
+    const id = `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, title, message, type }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  // Theme sync
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    localStorage.setItem('tv_ru_theme', JSON.stringify(theme));
+  }, [theme]);
+
+  const setTheme = useCallback((t: 'dark' | 'light') => setThemeState(t), []);
+  const toggleTheme = useCallback(() => setThemeState((p) => (p === 'dark' ? 'light' : 'dark')), []);
+
+  // Persist user data
+  useEffect(() => { localStorage.setItem('tv_ru_layout', JSON.stringify(chartLayout)); }, [chartLayout]);
+  useEffect(() => { localStorage.setItem('tv_ru_panes', JSON.stringify(chartPanes)); }, [chartPanes]);
+  useEffect(() => { localStorage.setItem('tv_ru_watchlists', JSON.stringify(watchlists)); }, [watchlists]);
+  useEffect(() => { localStorage.setItem('tv_ru_active_wl', JSON.stringify(activeWatchlistId)); }, [activeWatchlistId]);
+  useEffect(() => { localStorage.setItem('tv_ru_alerts', JSON.stringify(alerts)); }, [alerts]);
+  useEffect(() => { localStorage.setItem('tv_ru_paper_bal', JSON.stringify(paperBalance)); }, [paperBalance]);
+  useEffect(() => { localStorage.setItem('tv_ru_paper_pos', JSON.stringify(paperPositions)); }, [paperPositions]);
+  useEffect(() => { localStorage.setItem('tv_ru_paper_ord', JSON.stringify(paperOrders)); }, [paperOrders]);
+  useEffect(() => { localStorage.setItem('tv_ru_ideas', JSON.stringify(ideas)); }, [ideas]);
+  useEffect(() => { localStorage.setItem('tv_ru_user', JSON.stringify(user)); }, [user]);
+
+  // Router sync
+  useEffect(() => {
+    const onPop = () => {
+      setUrlState({ pathname: window.location.pathname || '/', search: window.location.search || '' });
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  // Global Ctrl+K shortcut for TradingView symbol search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchTargetMode('chart');
+        setSearchOpen(true);
+      }
+      if (e.key === 'Escape') {
+        setSearchOpen(false);
+        setAuthOpen(false);
+        setPublishIdeaOpen(false);
+        setSelectedIdea(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const searchParams = useMemo(() => new URLSearchParams(urlState.search), [urlState.search]);
+
+  const navigate = useCallback((to: string) => {
+    const [pathPart, queryPart] = to.split('?');
+    const nextSearch = queryPart ? `?${queryPart}` : '';
+    window.history.pushState({}, '', to);
+    setUrlState({ pathname: pathPart || '/', search: nextSearch });
+    if (!pathPart.startsWith('/chart')) {
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    }
+  }, []);
+
+  // Sync ?symbol= query param when entering /chart
+  useEffect(() => {
+    if (urlState.pathname === '/chart') {
+      const sym = new URLSearchParams(urlState.search).get('symbol');
+      if (sym) {
+        setChartPanes((prev) =>
+          prev.map((p, idx) => (idx === activePaneIndex ? { ...p, symbol: sym } : p))
+        );
+      }
+    }
+  }, [urlState.pathname, urlState.search]);
+
+  const activePane = chartPanes[activePaneIndex] || chartPanes[0];
+
+  const updateActivePane = useCallback(
+    (patch: Partial<ChartPaneConfig>) => {
+      setChartPanes((prev) =>
+        prev.map((pane, i) => (i === activePaneIndex ? { ...pane, ...patch } : pane))
+      );
+    },
+    [activePaneIndex]
+  );
+
+  const addStudyToActivePane = useCallback(
+    (studyId: string) => {
+      setChartPanes((prev) =>
+        prev.map((pane, i) => {
+          if (i !== activePaneIndex) return pane;
+          if (pane.studies.includes(studyId)) return pane;
+          return { ...pane, studies: [...pane.studies, studyId] };
+        })
+      );
+    },
+    [activePaneIndex]
+  );
+
+  const removeStudyFromActivePane = useCallback(
+    (studyId: string) => {
+      setChartPanes((prev) =>
+        prev.map((pane, i) => {
+          if (i !== activePaneIndex) return pane;
+          return { ...pane, studies: pane.studies.filter((s) => s !== studyId) };
+        })
+      );
+    },
+    [activePaneIndex]
+  );
+
+  const openChart = useCallback(
+    (symbol: string) => {
+      setChartPanes((prev) =>
+        prev.map((p, i) => (i === activePaneIndex ? { ...p, symbol } : p))
+      );
+      navigate(`/chart?symbol=${encodeURIComponent(symbol)}`);
+    },
+    [activePaneIndex, navigate]
+  );
+
+  const openSymbolPage = useCallback(
+    (symbol: string) => {
+      navigate(`/symbols/${encodeURIComponent(symbol)}`);
+    },
+    [navigate]
+  );
+
+  // Batch fetch LIVE quotes from Express -> scanner.tradingview.com
+  const refreshQuotes = useCallback(async (extraSymbols: string[] = []) => {
+    const allSyms = new Set<string>([
+      ...CATALOG_SYMBOLS.map((s) => s.fullSymbol),
+      ...watchlists.flatMap((w) => w.symbols.map((e) => e.fullSymbol)),
+      ...chartPanes.map((p) => p.symbol),
+      ...paperPositions.map((p) => p.symbol),
+      ...alerts.map((a) => a.symbol),
+      ...extraSymbols,
+    ]);
+    try {
+      const resp = await fetch('/api/quotes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbols: Array.from(allSyms) }),
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data?.quotes && Object.keys(data.quotes).length > 0) {
+        setQuotes((prev) => {
+          const merged = { ...prev };
+          for (const [k, q] of Object.entries<QuoteData>(data.quotes)) {
+            const cat = SYMBOL_LOOKUP[k];
+            merged[k] = {
+              ...prev[k],
+              ...q,
+              description: cat?.nameRu || q.description || prev[k]?.description || k,
+              logoid: q.logoid || cat?.logoid || prev[k]?.logoid,
+              baseLogoid: q.baseLogoid || cat?.baseLogoid || prev[k]?.baseLogoid,
+              currencyLogoid: q.currencyLogoid || cat?.currencyLogoid || prev[k]?.currencyLogoid,
+            };
+          }
+          return merged;
+        });
+      }
+    } catch {
+      // Keep cached/fallback quotes cleanly
+    }
+  }, [watchlists, chartPanes, paperPositions, alerts]);
+
+  useEffect(() => {
+    refreshQuotes();
+    const timer = setInterval(() => refreshQuotes(), 25_000);
+    return () => clearInterval(timer);
+  }, [refreshQuotes]);
+
+  // Evaluate live alerts whenever quotes update
+  useEffect(() => {
+    setAlerts((prev) => {
+      let changed = false;
+      const next = prev.map((al) => {
+        if (!al.active || al.triggered) return al;
+        const q = quotes[al.symbol];
+        if (!q?.close) return al;
+        const hit =
+          (al.condition === 'crossing_up' || al.condition === 'greater')
+            ? q.close >= al.targetPrice
+            : q.close <= al.targetPrice;
+        if (hit) {
+          changed = true;
+          pushToast(
+            `Оповещение: ${al.symbol}`,
+            `${al.message || `Цена достигла ${al.targetPrice}`} (тек. ${q.close})`,
+            'alert'
+          );
+          return { ...al, triggered: true, triggeredAt: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) };
+        }
+        return al;
+      });
+      return changed ? next : prev;
+    });
+  }, [quotes, pushToast]);
+
+  const getPrice = useCallback(
+    (fullSymbol: string) => {
+      return quotes[fullSymbol]?.close ?? SYMBOL_LOOKUP[fullSymbol]?.fallbackPrice ?? 100;
+    },
+    [quotes]
+  );
+
+  // Watchlist actions
+  const addSymbolToWatchlist = useCallback(
+    (fullSymbol: string) => {
+      setWatchlists((prev) =>
+        prev.map((w) => {
+          if (w.id !== activeWatchlistId) return w;
+          if (w.symbols.some((s) => s.fullSymbol === fullSymbol)) return w;
+          return { ...w, symbols: [{ fullSymbol, flag: 'none' }, ...w.symbols] };
+        })
+      );
+      refreshQuotes([fullSymbol]);
+      pushToast('Добавлено в котировки', fullSymbol, 'success');
+    },
+    [activeWatchlistId, refreshQuotes, pushToast]
+  );
+
+  const removeSymbolFromWatchlist = useCallback(
+    (fullSymbol: string) => {
+      setWatchlists((prev) =>
+        prev.map((w) =>
+          w.id === activeWatchlistId
+            ? { ...w, symbols: w.symbols.filter((s) => s.fullSymbol !== fullSymbol) }
+            : w
+        )
+      );
+    },
+    [activeWatchlistId]
+  );
+
+  const cycleSymbolFlag = useCallback(
+    (fullSymbol: string) => {
+      setWatchlists((prev) =>
+        prev.map((w) =>
+          w.id === activeWatchlistId
+            ? {
+                ...w,
+                symbols: w.symbols.map((s) => {
+                  if (s.fullSymbol !== fullSymbol) return s;
+                  const idx = FLAG_CYCLE.indexOf(s.flag || 'none');
+                  return { ...s, flag: FLAG_CYCLE[(idx + 1) % FLAG_CYCLE.length] };
+                }),
+              }
+            : w
+        )
+      );
+    },
+    [activeWatchlistId]
+  );
+
+  const createWatchlist = useCallback((name: string) => {
+    const id = `wl-${Date.now()}`;
+    setWatchlists((prev) => [...prev, { id, name, symbols: [{ fullSymbol: 'RUS:SBER', flag: 'none' }] }]);
+    setActiveWatchlistId(id);
+    pushToast('Список создан', name, 'success');
+  }, [pushToast]);
+
+  // Alert actions
+  const addAlert = useCallback(
+    (alert: Omit<PriceAlert, 'id' | 'createdAt' | 'triggered'>) => {
+      const next: PriceAlert = {
+        ...alert,
+        id: `al-${Date.now()}`,
+        triggered: false,
+        createdAt: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }),
+      };
+      setAlerts((prev) => [next, ...prev]);
+      pushToast('Оповещение создано', `${alert.symbol} @ ${alert.targetPrice}`, 'success');
+    },
+    [pushToast]
+  );
+
+  const deleteAlert = useCallback((id: string) => {
+    setAlerts((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const toggleAlert = useCallback((id: string) => {
+    setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, active: !a.active, triggered: false } : a)));
+  }, []);
+
+  // Paper trading actions
+  const placePaperOrder = useCallback(
+    (params: {
+      symbol: string;
+      side: 'buy' | 'sell';
+      orderType: 'market' | 'limit' | 'stop';
+      qty: number;
+      limitPrice?: number;
+      stopLoss?: number;
+      takeProfit?: number;
+    }) => {
+      const marketPrice = getPrice(params.symbol);
+      const execPrice = params.orderType === 'market' ? marketPrice : params.limitPrice || marketPrice;
+      const nowStr = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+
+      if (params.orderType === 'market') {
+        const pos: PaperPosition = {
+          id: `pos-${Date.now()}`,
+          symbol: params.symbol,
+          side: params.side,
+          qty: params.qty,
+          entryPrice: execPrice,
+          stopLoss: params.stopLoss,
+          takeProfit: params.takeProfit,
+          openedAt: `Сегодня, ${nowStr}`,
+        };
+        setPaperPositions((prev) => [pos, ...prev]);
+        setPaperOrders((prev) => [
+          {
+            id: `ord-${Date.now()}`,
+            symbol: params.symbol,
+            side: params.side,
+            orderType: 'market',
+            qty: params.qty,
+            price: execPrice,
+            stopLoss: params.stopLoss,
+            takeProfit: params.takeProfit,
+            status: 'filled',
+            createdAt: `Сегодня, ${nowStr}`,
+          },
+          ...prev,
+        ]);
+        pushToast(
+          `Заявка исполнена (${params.side === 'buy' ? 'Покупка' : 'Продажа'})`,
+          `${params.symbol} · ${params.qty} шт. по ${execPrice.toFixed(2)}`,
+          params.side === 'buy' ? 'success' : 'danger'
+        );
+      } else {
+        setPaperOrders((prev) => [
+          {
+            id: `ord-${Date.now()}`,
+            symbol: params.symbol,
+            side: params.side,
+            orderType: params.orderType,
+            qty: params.qty,
+            price: execPrice,
+            stopLoss: params.stopLoss,
+            takeProfit: params.takeProfit,
+            status: 'working',
+            createdAt: `Сегодня, ${nowStr}`,
+          },
+          ...prev,
+        ]);
+        pushToast(
+          `Лимитная заявка размещена`,
+          `${params.symbol} · ${params.side === 'buy' ? 'Покупка' : 'Продажа'} ${params.qty} @ ${execPrice}`,
+          'info'
+        );
+      }
+    },
+    [getPrice, pushToast]
+  );
+
+  const closePaperPosition = useCallback(
+    (id: string) => {
+      const pos = paperPositions.find((p) => p.id === id);
+      if (!pos) return;
+      const cur = getPrice(pos.symbol);
+      const pnl = (pos.side === 'buy' ? cur - pos.entryPrice : pos.entryPrice - cur) * pos.qty;
+      setPaperBalance((b) => +(b + pnl).toFixed(2));
+      setPaperPositions((prev) => prev.filter((p) => p.id !== id));
+      setPaperOrders((prev) => [
+        {
+          id: `ord-close-${Date.now()}`,
+          symbol: pos.symbol,
+          side: pos.side === 'buy' ? 'sell' : 'buy',
+          orderType: 'market',
+          qty: pos.qty,
+          price: cur,
+          status: 'filled',
+          pnl,
+          createdAt: `Сегодня, ${new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`,
+        },
+        ...prev,
+      ]);
+      pushToast(
+        `Позиция закрыта: ${pos.symbol}`,
+        `Результат: ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USD`,
+        pnl >= 0 ? 'success' : 'danger'
+      );
+    },
+    [paperPositions, getPrice, pushToast]
+  );
+
+  const cancelPaperOrder = useCallback((id: string) => {
+    setPaperOrders((prev) => prev.map((o) => (o.id === id ? { ...o, status: 'cancelled' } : o)));
+  }, []);
+
+  const resetPaperAccount = useCallback(() => {
+    setPaperBalance(100000);
+    setPaperPositions([]);
+    setPaperOrders([]);
+    pushToast('Счёт Paper Trading сброшен', 'Виртуальный баланс восстановлен до $100 000', 'info');
+  }, [pushToast]);
+
+  // Community ideas
+  const toggleIdeaLike = useCallback((id: string) => {
+    setIdeas((prev) =>
+      prev.map((idea) =>
+        idea.id === id
+          ? {
+              ...idea,
+              likedByMe: !idea.likedByMe,
+              likes: idea.likedByMe ? idea.likes - 1 : idea.likes + 1,
+            }
+          : idea
+      )
+    );
+  }, []);
+
+  const addIdeaComment = useCallback(
+    (ideaId: string, text: string) => {
+      const author = user.loggedIn ? user.username : 'Гость_RU';
+      const newComment = { id: `c-${Date.now()}`, author, text, time: 'Только что' };
+      setIdeas((prev) =>
+        prev.map((idea) =>
+          idea.id === ideaId ? { ...idea, comments: [...idea.comments, newComment] } : idea
+        )
+      );
+      setSelectedIdea((prev) =>
+        prev && prev.id === ideaId ? { ...prev, comments: [...prev.comments, newComment] } : prev
+      );
+    },
+    [user]
+  );
+
+  const publishIdea = useCallback(
+    (idea: Omit<CommunityIdea, 'id' | 'publishedAt' | 'likes' | 'comments'>) => {
+      const next: CommunityIdea = {
+        ...idea,
+        id: `idea-${Date.now()}`,
+        publishedAt: 'Только что',
+        likes: 1,
+        likedByMe: true,
+        comments: [],
+      };
+      setIdeas((prev) => [next, ...prev]);
+      pushToast('Идея опубликована!', idea.title, 'success');
+    },
+    [pushToast]
+  );
+
+  // User
+  const loginDemo = useCallback(
+    (username: string, email: string) => {
+      setUser({ loggedIn: true, username: username || 'Trader_RU', email: email || 'trader@tradingview.ru', plan: 'Premium' });
+      setAuthOpen(false);
+      pushToast(`Добро пожаловать, ${username || 'Trader_RU'}!`, 'Подключён демо-аккаунт с сохранением настроек', 'success');
+    },
+    [pushToast]
+  );
+
+  const logout = useCallback(() => {
+    setUser((u) => ({ ...u, loggedIn: false }));
+    pushToast('Вы вышли из аккаунта', undefined, 'info');
+  }, [pushToast]);
+
+  const openSearchModal = useCallback((mode: 'chart' | 'symbol' | 'watchlist' | 'compare' = 'chart') => {
+    setSearchTargetMode(mode);
+    setSearchOpen(true);
+  }, []);
+
+  // ==================== PINE SCRIPT STUDIO & REAL OHLCV ENGINE ====================
+  const DEFAULT_PINE_LAYERS: PineScriptLayer[] = useMemo(
+    () => [
+      {
+        id: 'layer-main-strategy',
+        name: PINE_LAB_TEMPLATES[0].name,
+        code: PINE_LAB_TEMPLATES[0].code,
+        visible: true,
+        inputOverrides: {},
+      },
+      {
+        id: 'layer-sub-rsi',
+        name: PINE_LAB_TEMPLATES[3].name,
+        code: PINE_LAB_TEMPLATES[3].code,
+        visible: true,
+        inputOverrides: {},
+      },
+    ],
+    []
+  );
+
+  const [chartEngineMode, setChartEngineMode] = useState<'pine' | 'tv-embed'>(() =>
+    loadLS('tv_ru_engine_mode', 'pine')
+  );
+  const [pineLayers, setPineLayers] = useState<PineScriptLayer[]>(() =>
+    loadLS('tv_ru_pine_layers', DEFAULT_PINE_LAYERS)
+  );
+  const [activePineLayerId, setActivePineLayerId] = useState<string>(
+    () => pineLayers[0]?.id || 'layer-main-strategy'
+  );
+  const [pineSettingsLayerId, setPineSettingsLayerId] = useState<string | null>(null);
+  const [candles, setCandles] = useState<OHLCVCandle[]>([]);
+  const [candlesSource, setCandlesSource] = useState<string>('');
+  const [candlesLoading, setCandlesLoading] = useState<boolean>(false);
+  const [barReplayIndex, setBarReplayIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tv_ru_engine_mode', JSON.stringify(chartEngineMode));
+    } catch {}
+  }, [chartEngineMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tv_ru_pine_layers', JSON.stringify(pineLayers));
+    } catch {}
+  }, [pineLayers]);
+
+  const reloadCandles = useCallback(async () => {
+    const sym = activePane.symbol;
+    const iv = activePane.interval;
+    setCandlesLoading(true);
+    try {
+      const resp = await fetch(
+        `/api/candles?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(iv)}`
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        setCandles(Array.isArray(data.candles) ? data.candles : []);
+        setCandlesSource(data.source || '');
+        setBarReplayIndex(null);
+      }
+    } catch {
+      // keep existing candles on transient error
+    } finally {
+      setCandlesLoading(false);
+    }
+  }, [activePane.symbol, activePane.interval]);
+
+  useEffect(() => {
+    if (urlState.pathname === '/chart' || chartEngineMode === 'pine') {
+      reloadCandles();
+    }
+  }, [urlState.pathname, chartEngineMode, reloadCandles]);
+
+  const visibleCandles = useMemo(() => {
+    if (barReplayIndex === null || barReplayIndex >= candles.length) return candles;
+    return candles.slice(0, Math.max(20, barReplayIndex));
+  }, [candles, barReplayIndex]);
+
+  const pineResults = useMemo(() => {
+    const out: Record<string, PineExecutionResult> = {};
+    for (const layer of pineLayers) {
+      out[layer.id] = executePineScript(layer.code, visibleCandles, {
+        symbol: activePane.symbol,
+        interval: activePane.interval,
+        inputOverrides: layer.inputOverrides,
+      });
+    }
+    return out;
+  }, [pineLayers, visibleCandles, activePane.symbol, activePane.interval]);
+
+  const addPineLayer = useCallback(
+    (name: string, code: string) => {
+      const id = `pine-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const next: PineScriptLayer = { id, name, code, visible: true, inputOverrides: {} };
+      setPineLayers((prev) => [...prev, next]);
+      setActivePineLayerId(id);
+      setChartEngineMode('pine');
+      pushToast('Скрипт Pine добавлен на график', name, 'success');
+      return id;
+    },
+    [pushToast]
+  );
+
+  const updatePineLayerCode = useCallback((id: string, code: string, name?: string) => {
+    setPineLayers((prev) =>
+      prev.map((l) => (l.id === id ? { ...l, code, name: name ?? l.name } : l))
+    );
+  }, []);
+
+  const togglePineLayerVisible = useCallback((id: string) => {
+    setPineLayers((prev) => prev.map((l) => (l.id === id ? { ...l, visible: !l.visible } : l)));
+  }, []);
+
+  const removePineLayer = useCallback(
+    (id: string) => {
+      setPineLayers((prev) => {
+        const filtered = prev.filter((l) => l.id !== id);
+        if (activePineLayerId === id && filtered.length) {
+          setActivePineLayerId(filtered[0].id);
+        }
+        return filtered;
+      });
+      if (pineSettingsLayerId === id) setPineSettingsLayerId(null);
+    },
+    [activePineLayerId, pineSettingsLayerId]
+  );
+
+  const setPineInputOverride = useCallback((layerId: string, inputId: string, value: any) => {
+    setPineLayers((prev) =>
+      prev.map((l) =>
+        l.id === layerId
+          ? { ...l, inputOverrides: { ...l.inputOverrides, [inputId]: value } }
+          : l
+      )
+    );
+  }, []);
+
+  const setPineInputOverridesBatch = useCallback(
+    (layerId: string, overrides: Record<string, any>) => {
+      setPineLayers((prev) =>
+        prev.map((l) =>
+          l.id === layerId
+            ? { ...l, inputOverrides: { ...l.inputOverrides, ...overrides } }
+            : l
+        )
+      );
+    },
+    []
+  );
+
+  const resetPineInputOverrides = useCallback((layerId: string) => {
+    setPineLayers((prev) =>
+      prev.map((l) => (l.id === layerId ? { ...l, inputOverrides: {} } : l))
+    );
+  }, []);
+
+  const commitPineInputsToCode = useCallback(
+    (layerId: string) => {
+      const layer = pineLayers.find((l) => l.id === layerId);
+      const res = pineResults[layerId];
+      if (!layer || !res) return;
+      const updated = applyInputsToPineCode(layer.code, res.inputs, layer.inputOverrides);
+      setPineLayers((prev) =>
+        prev.map((l) => (l.id === layerId ? { ...l, code: updated, inputOverrides: {} } : l))
+      );
+      pushToast(
+        'Параметры записаны в код Pine Script',
+        'Код обновлён и готов к копированию в официальный TradingView',
+        'success'
+      );
+    },
+    [pineLayers, pineResults, pushToast]
+  );
+
+  const openScriptInPineLab = useCallback(
+    (name: string, code: string, symbol?: string) => {
+      const existing = pineLayers.find((l) => l.name === name);
+      if (existing) {
+        setActivePineLayerId(existing.id);
+      } else {
+        const id = `pine-${Date.now()}`;
+        setPineLayers((prev) => [
+          ...prev,
+          { id, name, code, visible: true, inputOverrides: {} },
+        ]);
+        setActivePineLayerId(id);
+      }
+      setChartEngineMode('pine');
+      if (symbol) {
+        openChart(symbol);
+      } else {
+        navigate('/chart');
+      }
+      pushToast('Открыто в Pine Studio', name, 'info');
+    },
+    [pineLayers, openChart, navigate, pushToast]
+  );
+
+  return (
+    <AppContext.Provider
+      value={{
+        pathname: urlState.pathname,
+        searchParams,
+        navigate,
+        openChart,
+        openSymbolPage,
+        theme,
+        toggleTheme,
+        setTheme,
+        quotes,
+        getPrice,
+        refreshQuotes,
+        chartLayout,
+        setChartLayout,
+        chartPanes,
+        activePaneIndex,
+        setActivePaneIndex,
+        activePane,
+        updateActivePane,
+        addStudyToActivePane,
+        removeStudyFromActivePane,
+        chartEngineMode,
+        setChartEngineMode,
+        candles,
+        visibleCandles,
+        candlesSource,
+        candlesLoading,
+        reloadCandles,
+        barReplayIndex,
+        setBarReplayIndex,
+        pineLayers,
+        activePineLayerId,
+        setActivePineLayerId,
+        pineResults,
+        addPineLayer,
+        updatePineLayerCode,
+        togglePineLayerVisible,
+        removePineLayer,
+        setPineInputOverride,
+        setPineInputOverridesBatch,
+        resetPineInputOverrides,
+        commitPineInputsToCode,
+        openScriptInPineLab,
+        pineSettingsLayerId,
+        setPineSettingsLayerId,
+        watchlists,
+        activeWatchlistId,
+        setActiveWatchlistId,
+        addSymbolToWatchlist,
+        removeSymbolFromWatchlist,
+        cycleSymbolFlag,
+        createWatchlist,
+        alerts,
+        addAlert,
+        deleteAlert,
+        toggleAlert,
+        paperBalance,
+        paperPositions,
+        paperOrders,
+        placePaperOrder,
+        closePaperPosition,
+        cancelPaperOrder,
+        resetPaperAccount,
+        ideas,
+        toggleIdeaLike,
+        addIdeaComment,
+        publishIdea,
+        user,
+        loginDemo,
+        logout,
+        searchOpen,
+        setSearchOpen,
+        searchTargetMode,
+        openSearchModal,
+        authOpen,
+        setAuthOpen,
+        publishIdeaOpen,
+        setPublishIdeaOpen,
+        selectedIdea,
+        setSelectedIdea,
+        toasts,
+        pushToast,
+      }}
+    >
+      {children}
+    </AppContext.Provider>
+  );
+};
+
+export function useApp() {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+}

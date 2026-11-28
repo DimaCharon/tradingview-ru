@@ -1,0 +1,105 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --tv-bg: #ffffff;
+  --tv-bg-secondary: #f8f9fd;
+  --tv-surface: #f0f3fa;
+  --tv-surface-hover: #e3e7f1;
+  --tv-border: #e0e3eb;
+  --tv-text: #131722;
+  --tv-text-muted: #6a6d78;
+  --tv-blue: #2962ff;
+  --tv-blue-hover: #1e53e5;
+  --tv-green: #089981;
+  --tv-red: #f23645;
+  --tv-chart-bg: #ffffff;
+  --tv-panel-bg: #ffffff;
+}
+
+.dark {
+  --tv-bg: #0f1117;
+  --tv-bg-secondary: #131722;
+  --tv-surface: #1e222d;
+  --tv-surface-hover: #2a2e39;
+  --tv-border: #2a2e39;
+  --tv-text: #d1d4dc;
+  --tv-text-muted: #787b86;
+  --tv-blue: #2962ff;
+  --tv-blue-hover: #1e53e5;
+  --tv-green: #089981;
+  --tv-red: #f23645;
+  --tv-chart-bg: #131722;
+  --tv-panel-bg: #131722;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--tv-bg);
+  color: var(--tv-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom TradingView slim scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 123, 134, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 123, 134, 0.6);
+}
+
+.tv-hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.tv-hide-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* TradingView widget iframe sizing safety */
+.tradingview-widget-container {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.tradingview-widget-container iframe {
+  width: 100% !important;
+  height: 100% !important;
+  border: 0 !important;
+  display: block;
+}
+
+/* Promo Black Friday gradient matching ru.tradingview.com */
+.tv-bf-gradient {
+  background: linear-gradient(135deg, #000000 0%, #0d1226 42%, #192965 72%, #2962ff 100%);
+}
+
+.tv-hero-gradient {
+  background: radial-gradient(ellipse 80% 70% at 50% -10%, rgba(41, 98, 255, 0.32), transparent 65%),
+              radial-gradient(ellipse 50% 50% at 85% 20%, rgba(8, 153, 129, 0.18), transparent 60%),
+              linear-gradient(180deg, #090b12 0%, #101422 55%, #131722 100%);
+}
