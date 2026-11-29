@@ -35,6 +35,32 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { formatPrice, getShortTicker } from '../../utils/format';
+import { subscribeRealtimePrice } from '../../utils/realtimeFeed';
+import { OHLCVCandle } from '../../engine/pine/types';
+
+function intervalToStepSeconds(interval: string): number {
+  const map: Record<string, number> = {
+    '1': 60,
+    '5': 300,
+    '15': 900,
+    '30': 1800,
+    '60': 3600,
+    '240': 14400,
+    D: 86400,
+    W: 604800,
+    M: 2592000,
+  };
+  return map[interval] || 3600;
+}
+
+function formatCountdown(remSec: number): string {
+  const s = Math.max(0, Math.floor(remSec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
 
 interface PineChartCanvasProps {
   onOpenPineEditor: (layerId: string) => void;
@@ -56,6 +82,8 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
     candlesHasMore,
     reloadCandles,
     loadMoreCandles,
+    appendLiveBar,
+    updateLiveQuote,
     barReplayIndex,
     setBarReplayIndex,
     pineLayers,
@@ -68,6 +96,22 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const mainSeriesRef = useRef<ISeriesApi<any> | null>(null);
+  const volSeriesRef = useRef<ISeriesApi<any> | null>(null);
+  const liveCandleRef = useRef<OHLCVCandle | null>(null);
+  const lastQuoteSyncRef = useRef<number>(0);
+  const styleRef = useRef<string>(activePane.style);
+  styleRef.current = activePane.style;
+  const [liveBar, setLiveBar] = useState<OHLCVCandle | null>(null);
+  const [liveStream, setLiveStream] = useState<{
+    active: boolean;
+    source: string;
+    isWs: boolean;
+    bid?: number;
+    ask?: number;
+    dir: 'up' | 'down' | 'flat';
+  }>({ active: false, source: '', isWs: false, dir: 'flat' });
+  const [barCountdown, setBarCountdown] = useState<string>('');
   const savedRangeRef = useRef<{ from: number; to: number } | null>(null);
   const prevSeriesMetaRef = useRef<{ key: string; firstTime: number; count: number }>({
     key: '',
@@ -266,9 +310,12 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
         })
       );
     }
+    mainSeriesRef.current = mainSeries;
+    liveCandleRef.current = visibleCandles.length ? { ...visibleCandles[visibleCandles.length - 1] } : null;
 
     // 2. Subtle Volume Histogram on Pane 0 bottom
     const hasVol = visibleCandles.some((c) => c.volume > 0);
+    volSeriesRef.current = null;
     if (hasVol) {
       const volSeries = chart.addSeries(
         HistogramSeries,
@@ -290,6 +337,7 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
           color: c.close >= c.open ? 'rgba(8, 153, 129, 0.25)' : 'rgba(242, 54, 69, 0.25)',
         }))
       );
+      volSeriesRef.current = volSeries;
     }
 
     // 3. User-placed Horizontal Levels
@@ -489,6 +537,13 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
           from: savedRangeRef.current.from + shift,
           to: savedRangeRef.current.to + shift,
         };
+      } else if (visibleCandles.length > prevMeta.count && savedRangeRef.current.to >= prevMeta.count - 3) {
+        // Follow newly opened live bar smoothly at the right edge
+        const delta = visibleCandles.length - prevMeta.count;
+        appliedRange = {
+          from: savedRangeRef.current.from + delta,
+          to: savedRangeRef.current.to + delta,
+        };
       } else {
         appliedRange = { ...savedRangeRef.current };
       }
@@ -554,6 +609,8 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
+      mainSeriesRef.current = null;
+      volSeriesRef.current = null;
     };
   }, [
     theme,
@@ -567,9 +624,125 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
     placingHLine,
   ]);
 
+  // Real-Time WebSocket / Live Feed subscription -> 60fps direct series update (ZERO flicker!)
+  useEffect(() => {
+    setLiveBar(null);
+    setLiveStream({ active: false, source: '', isWs: false, dir: 'flat' });
+    if (barReplayIndex !== null) return;
+
+    const sym = activePane.symbol;
+    const iv = activePane.interval;
+    const step = intervalToStepSeconds(iv);
+
+    const unsubscribe = subscribeRealtimePrice(sym, iv, (tick) => {
+      const nowMs = Date.now();
+      const series = mainSeriesRef.current;
+      const cur = liveCandleRef.current;
+
+      // Update live Watchlist / Demo PnL / Price Alerts (throttled ~500ms)
+      if (nowMs - lastQuoteSyncRef.current >= 450) {
+        lastQuoteSyncRef.current = nowMs;
+        updateLiveQuote(sym, tick.price, tick.changePct);
+      }
+
+      const prevClose = cur?.close ?? tick.price;
+      const dir: 'up' | 'down' | 'flat' =
+        tick.price > prevClose ? 'up' : tick.price < prevClose ? 'down' : 'flat';
+
+      setLiveStream({
+        active: true,
+        source: tick.source,
+        isWs: tick.isWebSocket,
+        bid: tick.bid,
+        ask: tick.ask,
+        dir,
+      });
+
+      if (!cur || !series) return;
+
+      const rawBucket = Math.floor(tick.timeSec / step) * step;
+      const barTime = rawBucket < cur.time ? cur.time : rawBucket;
+
+      const pushToSeries = (bar: OHLCVCandle) => {
+        try {
+          const st = styleRef.current;
+          if (st === '2' || st === '3') {
+            series.update({ time: bar.time as UTCTimestamp, value: bar.close });
+          } else {
+            series.update({
+              time: bar.time as UTCTimestamp,
+              open: bar.open,
+              high: bar.high,
+              low: bar.low,
+              close: bar.close,
+            });
+          }
+          if (volSeriesRef.current && bar.volume > 0) {
+            volSeriesRef.current.update({
+              time: bar.time as UTCTimestamp,
+              value: bar.volume,
+              color: bar.close >= bar.open ? 'rgba(8, 153, 129, 0.25)' : 'rgba(242, 54, 69, 0.25)',
+            });
+          }
+        } catch {}
+      };
+
+      if (barTime === cur.time) {
+        const updated: OHLCVCandle = {
+          time: cur.time,
+          open: cur.open,
+          high: Math.max(cur.high, tick.high ?? tick.price, tick.price),
+          low: Math.min(cur.low, tick.low ?? tick.price, tick.price),
+          close: tick.price,
+          volume: tick.volume !== undefined ? Math.max(cur.volume, tick.volume) : cur.volume,
+        };
+        liveCandleRef.current = updated;
+        pushToSeries(updated);
+        setLiveBar(updated);
+      } else if (barTime > cur.time) {
+        // Current candle just closed & new candle opened -> recalculate Pine indicators!
+        const closedPrev = { ...cur };
+        const fresh: OHLCVCandle = {
+          time: barTime,
+          open: tick.open ?? cur.close,
+          high: Math.max(tick.open ?? cur.close, tick.high ?? tick.price, tick.price),
+          low: Math.min(tick.open ?? cur.close, tick.low ?? tick.price, tick.price),
+          close: tick.price,
+          volume: tick.volume ?? 0,
+        };
+        liveCandleRef.current = fresh;
+        pushToSeries(fresh);
+        setLiveBar(fresh);
+        appendLiveBar(closedPrev);
+        appendLiveBar(fresh);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [activePane.symbol, activePane.interval, barReplayIndex, appendLiveBar, updateLiveQuote]);
+
+  // Authentic TradingView live bar countdown timer (updates every second!)
+  useEffect(() => {
+    if (barReplayIndex !== null) {
+      setBarCountdown('');
+      return;
+    }
+    const step = intervalToStepSeconds(activePane.interval);
+    const updateTimer = () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const nextClose = (Math.floor(nowSec / step) + 1) * step;
+      setBarCountdown(formatCountdown(nextClose - nowSec));
+    };
+    updateTimer();
+    const id = window.setInterval(updateTimer, 1000);
+    return () => window.clearInterval(id);
+  }, [activePane.interval, barReplayIndex]);
+
   const exchange = activePane.symbol.includes(':') ? activePane.symbol.split(':')[0] : '';
   const ticker = getShortTicker(activePane.symbol);
-  const displayCandle = hoveredCandle || visibleCandles[visibleCandles.length - 1];
+  const displayCandle = hoveredCandle || liveBar || visibleCandles[visibleCandles.length - 1];
   const prevCandle =
     visibleCandles.length >= 2 ? visibleCandles[visibleCandles.length - 2] : displayCandle;
   const barChg =
@@ -594,9 +767,25 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
             · {activePane.interval}
             <span className="hidden sm:inline"> · {exchange || 'MARKET'}</span>
           </span>
-          {candlesSource && (
+          {liveStream.active ? (
+            <span
+              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-[#089981]/15 text-[#089981] font-bold"
+              title={`Поток реального времени: ${liveStream.source}`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[#089981] animate-pulse" />
+              LIVE
+              {barCountdown && <span className="font-mono font-semibold opacity-90">· {barCountdown}</span>}
+            </span>
+          ) : candlesSource ? (
             <span className="hidden md:inline-flex text-[10px] px-1.5 py-0.5 rounded bg-[#089981]/10 text-[#089981] font-semibold">
               ● {candlesSource}
+            </span>
+          ) : null}
+          {liveStream.bid && liveStream.ask && (
+            <span className="hidden lg:inline-flex items-center gap-1 text-[10px] tabular-nums text-[#787b86]">
+              <span className="text-[#f23645]">B {formatPrice(liveStream.bid)}</span>
+              <span>/</span>
+              <span className="text-[#089981]">A {formatPrice(liveStream.ask)}</span>
             </span>
           )}
           {visibleCandles.length > 0 && (

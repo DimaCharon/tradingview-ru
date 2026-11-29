@@ -90,6 +90,7 @@ interface AppContextValue {
   quotes: Record<string, QuoteData>;
   getPrice: (fullSymbol: string) => number;
   refreshQuotes: (extraSymbols?: string[]) => Promise<void>;
+  updateLiveQuote: (fullSymbol: string, price: number, changePct?: number) => void;
 
   // Multi-Chart Workspace
   chartLayout: ChartLayoutMode;
@@ -113,6 +114,7 @@ interface AppContextValue {
   candlesHasMore: boolean;
   reloadCandles: () => Promise<void>;
   loadMoreCandles: () => Promise<number>;
+  appendLiveBar: (bar: OHLCVCandle) => void;
   barReplayIndex: number | null;
   setBarReplayIndex: React.Dispatch<React.SetStateAction<number | null>>;
   pineLayers: PineScriptLayer[];
@@ -656,9 +658,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [watchlists, chartPanes, paperPositions, alerts]);
 
+  const updateLiveQuote = useCallback((fullSymbol: string, price: number, changePct?: number) => {
+    if (!Number.isFinite(price) || price <= 0) return;
+    setQuotes((prev) => {
+      const existing = prev[fullSymbol];
+      const cat = SYMBOL_LOOKUP[fullSymbol];
+      const openRef = existing?.open && existing.open > 0 ? existing.open : existing?.close || price;
+      const computedChg =
+        typeof changePct === 'number' && Number.isFinite(changePct)
+          ? changePct
+          : openRef > 0
+          ? ((price - openRef) / openRef) * 100
+          : existing?.change ?? 0;
+      return {
+        ...prev,
+        [fullSymbol]: {
+          ...(existing || {
+            fullSymbol,
+            symbol: fullSymbol.includes(':') ? fullSymbol.split(':')[1] : fullSymbol,
+            description: cat?.nameRu || fullSymbol,
+            currency: cat?.currency || 'USD',
+            exchange: fullSymbol.includes(':') ? fullSymbol.split(':')[0] : '',
+            logoid: cat?.logoid,
+            baseLogoid: cat?.baseLogoid,
+            currencyLogoid: cat?.currencyLogoid,
+            volume: null,
+            changeAbs: null,
+          }),
+          close: price,
+          change: computedChg,
+          changeAbs: openRef > 0 ? price - openRef : existing?.changeAbs ?? null,
+          high: existing?.high ? Math.max(existing.high, price) : price,
+          low: existing?.low ? Math.min(existing.low, price) : price,
+        },
+      };
+    });
+  }, []);
+
   useEffect(() => {
     refreshQuotes();
-    const timer = setInterval(() => refreshQuotes(), 25_000);
+    const timer = setInterval(() => refreshQuotes(), 10_000);
     return () => clearInterval(timer);
   }, [refreshQuotes]);
 
@@ -1463,6 +1502,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [activePane.symbol, activePane.interval, candlesHasMore]);
 
+  const appendLiveBar = useCallback((bar: OHLCVCandle) => {
+    if (!Number.isFinite(bar.time) || !Number.isFinite(bar.close) || bar.close <= 0) return;
+    setCandles((prev) => {
+      if (!prev.length) return [bar];
+      const last = prev[prev.length - 1];
+      if (bar.time === last.time) {
+        const next = prev.slice();
+        next[next.length - 1] = {
+          ...last,
+          high: Math.max(last.high, bar.high),
+          low: Math.min(last.low, bar.low),
+          close: bar.close,
+          volume: Math.max(last.volume || 0, bar.volume || 0),
+        };
+        return next;
+      }
+      if (bar.time > last.time) {
+        return [...prev, bar];
+      }
+      return prev;
+    });
+  }, []);
+
   useEffect(() => {
     if (urlState.pathname === '/chart' || chartEngineMode === 'pine') {
       reloadCandles();
@@ -1859,6 +1921,7 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
         quotes,
         getPrice,
         refreshQuotes,
+        updateLiveQuote,
         chartLayout,
         setChartLayout,
         chartPanes,
@@ -1878,6 +1941,7 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
         candlesHasMore,
         reloadCandles,
         loadMoreCandles,
+        appendLiveBar,
         barReplayIndex,
         setBarReplayIndex,
         pineLayers,
