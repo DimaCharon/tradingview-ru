@@ -68,7 +68,7 @@ export const Header: React.FC = () => {
   };
 
   const navBtnClass = (active: boolean) =>
-    `px-3 py-2 rounded-full text-[14px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+    `px-3 py-2 rounded-full text-[14px] font-medium whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
       active
         ? 'bg-[#f0f3fa] dark:bg-[#2a2e39] text-[#131722] dark:text-white'
         : 'text-[#131722] dark:text-[#d1d4dc] hover:bg-[#f0f3fa] dark:hover:bg-[#2a2e39]'
@@ -299,12 +299,12 @@ export const Header: React.FC = () => {
               )}
             </div>
 
-            {/* Демо-счёт */}
+            {/* Демо */}
             <button
               onClick={() => go('/demo')}
               className={navBtnClass(pathname === '/demo' || pathname === '/brokers')}
             >
-              Демо-счёт
+              Демо
             </button>
 
             {/* Тарифы / Ещё */}
