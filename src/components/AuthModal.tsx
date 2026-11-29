@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
-import { X, ShieldCheck, Crown, AlertCircle, Lock, Mail, User as UserIcon } from 'lucide-react';
+import { X, AlertCircle, Lock, Mail, User as UserIcon } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { TVLogo } from './TVLogo';
 
 export const AuthModal: React.FC = () => {
-  const { authOpen, setAuthOpen, loginWithCredentials, registerAccount, loginAsAdminQuick } = useApp();
+  const { authOpen, setAuthOpen, loginWithCredentials, registerAccount } = useApp();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [identifier, setIdentifier] = useState('');
   const [username, setUsername] = useState('');
@@ -41,7 +41,7 @@ export const AuthModal: React.FC = () => {
       onClick={() => setAuthOpen(false)}
     >
       <div
-        className="w-full max-w-[430px] bg-white dark:bg-[#1e222d] border-t sm:border border-[#e0e3eb] dark:border-[#2a2e39] rounded-t-2xl sm:rounded-2xl shadow-2xl p-5 sm:p-6 relative pb-safe max-h-[92dvh] overflow-y-auto"
+        className="w-full max-w-[420px] bg-white dark:bg-[#1e222d] border-t sm:border border-[#e0e3eb] dark:border-[#2a2e39] rounded-t-2xl sm:rounded-2xl shadow-2xl p-5 sm:p-6 relative pb-safe max-h-[92dvh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <button
@@ -54,12 +54,12 @@ export const AuthModal: React.FC = () => {
         <div className="mb-5 text-[#131722] dark:text-white">
           <TVLogo />
           <h2 className="text-[22px] font-bold mt-4">
-            {mode === 'login' ? 'Вход в аккаунт' : 'Создать аккаунт'}
+            {mode === 'login' ? 'Вход в аккаунт' : 'Регистрация'}
           </h2>
           <p className="text-[13px] text-[#6a6d78] dark:text-[#787b86] mt-1">
             {mode === 'login'
-              ? 'Войдите по логину или email, чтобы синхронизировать графики, скрипты и настройки.'
-              : 'Зарегистрируйте новый аккаунт трейдера. Подписки настраиваются без изменений в разделе тарифов.'}
+              ? 'Войдите, чтобы синхронизировать графики, скрипты, оповещения и демо-счёт.'
+              : 'Создайте аккаунт трейдера для работы с графиками, индикаторами и демо-счётом.'}
           </p>
         </div>
 
@@ -114,7 +114,8 @@ export const AuthModal: React.FC = () => {
                   type="text"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="DimaCharon или admin@tradingview.ru"
+                  placeholder="Введите логин или email"
+                  autoComplete="username"
                   className="w-full h-10 pl-9 pr-3 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] text-[14px] outline-none focus:border-[#2962ff]"
                   required
                 />
@@ -132,7 +133,8 @@ export const AuthModal: React.FC = () => {
                     type="text"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="Trader_RU"
+                    placeholder="Ваш логин"
+                    autoComplete="username"
                     className="w-full h-10 pl-9 pr-3 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] text-[14px] outline-none focus:border-[#2962ff]"
                     required
                   />
@@ -148,7 +150,8 @@ export const AuthModal: React.FC = () => {
                     type="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="trader@example.ru"
+                    placeholder="name@example.com"
+                    autoComplete="email"
                     className="w-full h-10 pl-9 pr-3 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] text-[14px] outline-none focus:border-[#2962ff]"
                     required
                   />
@@ -168,6 +171,7 @@ export const AuthModal: React.FC = () => {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Минимум 6 символов"
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                 className="w-full h-10 pl-9 pr-3 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] text-[14px] outline-none focus:border-[#2962ff]"
                 required
               />
@@ -178,42 +182,9 @@ export const AuthModal: React.FC = () => {
             type="submit"
             className="w-full h-11 rounded-lg bg-[#2962ff] hover:bg-[#1e53e5] text-white font-semibold text-[14px] transition-colors mt-1"
           >
-            {mode === 'login' ? 'Войти в аккаунт' : 'Зарегистрироваться'}
+            {mode === 'login' ? 'Войти в аккаунт' : 'Создать аккаунт'}
           </button>
         </form>
-
-        {/* Quick Admin Login Block */}
-        <div className="mt-4 pt-4 border-t border-[#e0e3eb] dark:border-[#2a2e39] space-y-2">
-          <button
-            type="button"
-            onClick={loginAsAdminQuick}
-            className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-[#2962ff]/12 to-[#7e57c2]/15 border border-[#2962ff]/30 hover:border-[#2962ff] text-left flex items-center justify-between gap-2 transition-colors"
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#2962ff] to-[#7e57c2] text-white flex items-center justify-center shrink-0">
-                <Crown className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-[#131722] dark:text-white flex items-center gap-1.5">
-                  Войти как Администратор
-                  <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#2962ff] text-white">
-                    Premium
-                  </span>
-                </div>
-                <div className="text-[11px] text-[#787b86] truncate">
-                  DimaCharon · Управление пользователями и API для ИИ
-                </div>
-              </div>
-            </div>
-          </button>
-
-          <div className="p-2.5 rounded-lg bg-[#089981]/10 text-[#089981] text-[11px] flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 shrink-0" />
-            <span>
-              Пароли хешируются перед сохранением. Администратор может сменить пароль в разделе «Кабинет → Безопасность».
-            </span>
-          </div>
-        </div>
       </div>
     </div>
   );

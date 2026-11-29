@@ -8,7 +8,6 @@ import {
   Play,
   ArrowUpRight,
   Code2,
-  Star,
   Sparkles,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -16,7 +15,6 @@ import { TradingViewWidget } from '../components/TradingViewWidget';
 import { SymbolLogo } from '../components/SymbolLogo';
 import { CATALOG_SYMBOLS, FEATURED_IPOS } from '../data/catalog';
 import { PINE_SCRIPTS } from '../data/ideas';
-import { BROKERS_LIST } from '../data/brokers';
 import { QuoteData } from '../types/market';
 import { fetchScannerSmart } from '../utils/clientData';
 import { formatPrice, formatPercent, getShortTicker, getWidgetChartSymbol } from '../utils/format';
@@ -342,7 +340,7 @@ export const HomePage: React.FC = () => {
             { id: 'sec-ru-stocks', label: 'Акции России' },
             { id: 'sec-crypto-fx', label: 'Криптовалюты и Форекс' },
             { id: 'sec-news-cal', label: 'Новости и Экономика' },
-            { id: 'sec-brokers', label: 'Брокеры' },
+            { id: 'sec-brokers', label: 'Демо-счёт' },
           ].map((pill) => (
             <button
               key={pill.id}
@@ -992,71 +990,55 @@ export const HomePage: React.FC = () => {
           </div>
         </section>
 
-        {/* ==================== 8. ТОРГОВЛЯ И БРОКЕРЫ ==================== */}
+        {/* ==================== 8. ТОРГОВЛЯ НА ДЕМО-СЧЁТЕ ==================== */}
         <section id="sec-brokers" className="scroll-mt-28 space-y-5">
           <div className="flex items-center justify-between flex-wrap gap-3">
             <div>
               <button
-                onClick={() => navigate('/brokers')}
+                onClick={() => navigate('/demo')}
                 className="group flex items-center gap-1.5 text-[24px] sm:text-[28px] font-bold hover:text-[#2962ff]"
               >
-                Торговля и брокеры
+                Торговля на демо-счёте
                 <ChevronRight className="w-6 h-6 transition-transform group-hover:translate-x-1" />
               </button>
               <p className="text-[14px] text-[#6a6d78] dark:text-[#787b86] mt-1">
-                Торгуйте прямо на Суперграфиках через проверенных брокеров или практикуйтесь без риска в симуляторе Paper Trading.
+                Открывайте сделки Long и Short по любым рыночным парам на встроенном виртуальном счёте с живыми котировками — без риска и сторонних брокеров.
               </p>
             </div>
             <button
-              onClick={() => navigate('/brokers')}
-              className="px-4 h-9 rounded-full border border-[#e0e3eb] dark:border-[#2a2e39] hover:border-[#2962ff] text-[13px] font-semibold"
+              onClick={() => navigate('/demo')}
+              className="px-4 h-9 rounded-full bg-[#2962ff] hover:bg-[#1e53e5] text-white text-[13px] font-semibold"
             >
-              Все брокеры
+              Открыть демо-счёт
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {BROKERS_LIST.slice(0, 8).map((b) => (
-              <div
-                key={b.id}
-                className="rounded-2xl border border-[#e0e3eb] dark:border-[#2a2e39] bg-white dark:bg-[#161a25] p-5 flex flex-col justify-between gap-4 hover:border-[#2962ff] transition-all"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div
-                      className="w-12 h-12 rounded-xl text-white font-black text-[16px] flex items-center justify-center shadow"
-                      style={{ backgroundColor: b.logoColor }}
-                    >
-                      {b.initials}
-                    </div>
-                    {b.badge && (
-                      <span className="px-2 py-0.5 rounded-full bg-[#2962ff]/12 text-[#2962ff] text-[11px] font-bold">
-                        {b.badge}
-                      </span>
-                    )}
-                  </div>
-
-                  <div>
-                    <h3 className="text-[17px] font-bold">{b.name}</h3>
-                    <div className="text-[12px] text-[#787b86] mt-0.5">{b.assets.join(', ')}</div>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 text-[13px]">
-                    <Star className="w-4 h-4 text-[#ff9800] fill-[#ff9800]" />
-                    <strong className="tabular-nums">{b.rating}</strong>
-                    <span className="text-[#089981] font-semibold">{b.ratingLabel}</span>
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => (b.id === 'paper' ? navigate('/chart') : navigate('/brokers'))}
-                  className="w-full h-9 rounded-lg bg-[#f0f3fa] dark:bg-[#2a2e39] hover:bg-[#2962ff] hover:text-white text-[13px] font-semibold flex items-center justify-center gap-1 transition-colors"
-                >
-                  {b.id === 'paper' ? 'Открыть симулятор' : 'Подробнее'}
-                  <ArrowUpRight className="w-4 h-4" />
-                </button>
+          <div className="rounded-2xl border border-[#e0e3eb] dark:border-[#2a2e39] bg-gradient-to-br from-[#131722] via-[#1b2236] to-[#131722] text-white p-6 sm:p-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
+            <div className="space-y-2 max-w-xl">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#089981]/20 text-[#26a69a] text-xs font-semibold">
+                Виртуальный депозит $100 000 · Комиссия 0%
               </div>
-            ))}
+              <h3 className="text-xl sm:text-2xl font-bold">
+                Практикуйте торговлю и проверяйте стратегии на реальном рынке
+              </h3>
+              <p className="text-sm text-[#9598a1]">
+                Рыночные, лимитные и стоп-заявки, Stop Loss и Take Profit, мгновенный расчёт PnL и синхронизация с Суперграфиками Pine Studio.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-3 shrink-0">
+              <button
+                onClick={() => navigate('/demo')}
+                className="h-11 px-5 rounded-xl bg-[#089981] hover:bg-[#067a67] text-white text-sm font-bold flex items-center gap-1.5"
+              >
+                Открыть сделку <ArrowUpRight className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => navigate('/chart')}
+                className="h-11 px-5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-sm font-semibold flex items-center gap-1.5"
+              >
+                <LineChart className="w-4 h-4" /> Суперграфики
+              </button>
+            </div>
           </div>
         </section>
       </main>

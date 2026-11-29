@@ -13,6 +13,7 @@ import {
   UserAccount,
   AccountRole,
   SubscriptionPlan,
+  PendingSubscriptionGrant,
   AiApiKey,
   AiApiScope,
   AiVerificationLog,
@@ -39,7 +40,6 @@ import {
   buildOpenApiSpec,
   createDefaultAccounts,
   createDefaultAiKeys,
-  DEFAULT_ADMIN_ID,
   executeAiVerifyRequest,
   generateAiApiKey,
   hashPassword,
@@ -56,7 +56,7 @@ function readRouteFromLocation(): { pathname: string; search: string } {
     }
     // Strip repo subpath like /tradingview-ru or /tradingview-ru/
     const parts = window.location.pathname.split('/').filter(Boolean);
-    const known = new Set(['chart', 'markets', 'screener', 'heatmap', 'calendar', 'ideas', 'scripts', 'brokers', 'pricing', 'symbols', 'account']);
+    const known = new Set(['chart', 'markets', 'screener', 'heatmap', 'calendar', 'ideas', 'scripts', 'brokers', 'demo', 'pricing', 'symbols', 'account']);
     if (parts.length >= 2 && known.has(parts[1])) {
       return { pathname: '/' + parts.slice(1).join('/'), search: window.location.search || '' };
     }
@@ -166,7 +166,7 @@ interface AppContextValue {
   }) => void;
   closePaperPosition: (id: string) => void;
   cancelPaperOrder: (id: string) => void;
-  resetPaperAccount: () => void;
+  resetPaperAccount: (startingBalance?: number) => void;
 
   // Community Ideas
   ideas: CommunityIdea[];
@@ -176,11 +176,11 @@ interface AppContextValue {
 
   // Accounts, Auth, Admin & AI API System
   accounts: UserAccount[];
+  pendingGrants: PendingSubscriptionGrant[];
   user: UserProfile;
   isAdmin: boolean;
   loginWithCredentials: (identifier: string, password: string) => { ok: boolean; error?: string };
   registerAccount: (username: string, email: string, password: string) => { ok: boolean; error?: string };
-  loginAsAdminQuick: () => void;
   loginDemo: (username: string, email: string) => void;
   logout: () => void;
   updateProfile: (patch: { username?: string; bio?: string; avatarColor?: string }) => { ok: boolean; error?: string };
@@ -194,6 +194,12 @@ interface AppContextValue {
   }) => { ok: boolean; error?: string };
   adminUpdateUser: (id: string, patch: { role?: AccountRole; plan?: SubscriptionPlan }) => void;
   adminDeleteUser: (id: string) => void;
+  adminGrantSubscription: (
+    targetIdOrEmail: string,
+    plan: SubscriptionPlan,
+    note?: string
+  ) => { ok: boolean; mode?: 'applied' | 'pending'; message: string };
+  adminRevokePendingGrant: (id: string) => void;
   // AI API Keys & Indicator Verification Logs (Admin)
   aiApiKeys: AiApiKey[];
   aiLogs: AiVerificationLog[];
@@ -364,10 +370,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [sessionAccountId, setSessionAccountId] = useState<string | null>(() => {
     const raw = localStorage.getItem('tv_ru_session_id_v1');
-    if (raw === '__logged_out__') return null;
-    if (raw) return raw;
-    // First visit: sign straight into the Admin account with max subscription
-    return DEFAULT_ADMIN_ID;
+    if (!raw || raw === '__logged_out__') return null;
+    return raw;
+  });
+
+  const [pendingGrants, setPendingGrants] = useState<PendingSubscriptionGrant[]>(() =>
+    loadLS<PendingSubscriptionGrant[]>('tv_ru_pending_grants_v1', [])
+  );
+
+  // Brute-force login protection state
+  const [loginLockState, setLoginLockState] = useState<{ fails: number; lockUntil: number }>({
+    fails: 0,
+    lockUntil: 0,
   });
 
   const activeAccount = useMemo(
@@ -424,17 +438,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     try {
+      localStorage.setItem('tv_ru_pending_grants_v1', JSON.stringify(pendingGrants));
+    } catch {}
+  }, [pendingGrants]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem('tv_ru_ai_keys_v1', JSON.stringify(aiApiKeys));
     } catch {}
-    // Keep Express backend synchronized when running with Node server
-    if (!isStaticHosting()) {
+    // Authenticated admin sync to Express backend (only if admin secret configured in sessionStorage)
+    const adminSecret = sessionStorage.getItem('tv_ru_admin_secret') || '';
+    if (!isStaticHosting() && isAdmin && adminSecret) {
       fetch('/api/admin/sync-keys', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Secret': adminSecret,
+        },
         body: JSON.stringify({ keys: aiApiKeys }),
       }).catch(() => {});
     }
-  }, [aiApiKeys]);
+  }, [aiApiKeys, isAdmin]);
 
   useEffect(() => {
     try {
@@ -855,12 +879,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPaperOrders((prev) => prev.map((o) => (o.id === id ? { ...o, status: 'cancelled' } : o)));
   }, []);
 
-  const resetPaperAccount = useCallback(() => {
-    setPaperBalance(100000);
-    setPaperPositions([]);
-    setPaperOrders([]);
-    pushToast('Счёт Paper Trading сброшен', 'Виртуальный баланс восстановлен до $100 000', 'info');
-  }, [pushToast]);
+  const resetPaperAccount = useCallback(
+    (startingBalance = 100000) => {
+      const safeBal = Math.max(100, Math.min(100_000_000, Number(startingBalance) || 100000));
+      setPaperBalance(safeBal);
+      setPaperPositions([]);
+      setPaperOrders([]);
+      pushToast(
+        'Демо-счёт обновлён',
+        `Виртуальный баланс установлен: $${safeBal.toLocaleString('en-US')}`,
+        'info'
+      );
+    },
+    [pushToast]
+  );
 
   // Community ideas
   const toggleIdeaLike = useCallback((id: string) => {
@@ -912,6 +944,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // ==================== ACCOUNTS, AUTH, ADMIN & AI API SYSTEM ====================
   const loginWithCredentials = useCallback(
     (identifier: string, password: string): { ok: boolean; error?: string } => {
+      const nowMs = Date.now();
+      if (loginLockState.lockUntil > nowMs) {
+        const sec = Math.ceil((loginLockState.lockUntil - nowMs) / 1000);
+        return {
+          ok: false,
+          error: `Слишком много неудачных попыток. Повторите через ${sec} сек.`,
+        };
+      }
       const needle = identifier.trim().toLowerCase();
       if (!needle || !password) {
         return { ok: false, error: 'Введите email/логин и пароль.' };
@@ -920,8 +960,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (a) => a.email.toLowerCase() === needle || a.username.toLowerCase() === needle
       );
       if (!found || !verifyPassword(password, found.passwordHash)) {
+        const nextFails = loginLockState.fails + 1;
+        if (nextFails >= 5) {
+          setLoginLockState({ fails: 0, lockUntil: nowMs + 60_000 });
+          return {
+            ok: false,
+            error: 'Слишком много неудачных попыток входа. Повторите через 60 сек.',
+          };
+        }
+        setLoginLockState({ fails: nextFails, lockUntil: 0 });
         return { ok: false, error: 'Неверный логин/email или пароль.' };
       }
+      setLoginLockState({ fails: 0, lockUntil: 0 });
       const now = new Date().toISOString();
       setAccounts((prev) =>
         prev.map((a) => (a.id === found.id ? { ...a, lastLoginAt: now } : a))
@@ -930,14 +980,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAuthOpen(false);
       pushToast(
         `С возвращением, ${found.username}!`,
-        found.role === 'admin'
-          ? `Админ-аккаунт · Подписка ${found.plan}`
-          : `Тариф ${found.plan}`,
+        `Тариф ${found.plan}`,
         'success'
       );
       return { ok: true };
     },
-    [accounts, pushToast]
+    [accounts, loginLockState, pushToast]
   );
 
   const registerAccount = useCallback(
@@ -953,6 +1001,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (accounts.some((a) => a.username.toLowerCase() === cleanName.toLowerCase())) {
         return { ok: false, error: 'Это имя пользователя уже занято.' };
       }
+      // Check if Admin pre-granted a subscription for this email!
+      const pending = pendingGrants.find((g) => g.email.toLowerCase() === cleanEmail);
+      const assignedPlan: SubscriptionPlan = pending ? pending.plan : 'Basic';
+      if (pending) {
+        setPendingGrants((prev) => prev.filter((g) => g.id !== pending.id));
+      }
+
       const now = new Date().toISOString();
       const colors = ['#2962ff', '#089981', '#7e57c2', '#f57c00', '#e91e63'];
       const next: UserAccount = {
@@ -961,7 +1016,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         email: cleanEmail,
         passwordHash: hashPassword(password),
         role: 'user',
-        plan: 'Basic',
+        plan: assignedPlan,
         bio: '',
         avatarColor: colors[accounts.length % colors.length],
         createdAt: now,
@@ -970,40 +1025,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAccounts((prev) => [...prev, next]);
       setSessionAccountId(next.id);
       setAuthOpen(false);
-      pushToast(`Аккаунт ${cleanName} создан!`, 'Тариф Basic активирован', 'success');
+      pushToast(`Аккаунт ${cleanName} создан!`, `Тариф ${assignedPlan} активирован`, 'success');
       return { ok: true };
     },
-    [accounts, pushToast]
+    [accounts, pendingGrants, pushToast]
   );
-
-  const loginAsAdminQuick = useCallback(() => {
-    const adminAcc = accounts.find((a) => a.role === 'admin');
-    if (!adminAcc) return;
-    setSessionAccountId(adminAcc.id);
-    setAuthOpen(false);
-    pushToast(
-      `Вход в Админ-аккаунт: ${adminAcc.username}`,
-      `Подписка ${adminAcc.plan} · Доступ к выпуску API для ИИ`,
-      'success'
-    );
-  }, [accounts, pushToast]);
 
   const loginDemo = useCallback(
     (username: string, email: string) => {
       const existing = accounts.find(
         (a) =>
-          a.email.toLowerCase() === email.trim().toLowerCase() ||
-          a.username.toLowerCase() === username.trim().toLowerCase()
+          a.role !== 'admin' &&
+          (a.email.toLowerCase() === email.trim().toLowerCase() ||
+            a.username.toLowerCase() === username.trim().toLowerCase())
       );
       if (existing) {
         setSessionAccountId(existing.id);
         setAuthOpen(false);
-        pushToast(`Добро пожаловать, ${existing.username}!`, `Подписка ${existing.plan}`, 'success');
         return;
       }
       registerAccount(username || 'Trader_RU', email || 'trader@tradingview.ru', 'trader1234');
     },
-    [accounts, registerAccount, pushToast]
+    [accounts, registerAccount]
   );
 
   const logout = useCallback(() => {
@@ -1125,6 +1168,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       pushToast('Аккаунт удалён', undefined, 'info');
     },
     [isAdmin, activeAccount, pushToast]
+  );
+
+  // Grant subscription by User ID or Email (applies immediately if found, or saves pending grant by Email!)
+  const adminGrantSubscription = useCallback(
+    (
+      targetIdOrEmail: string,
+      plan: SubscriptionPlan,
+      note?: string
+    ): { ok: boolean; mode?: 'applied' | 'pending'; message: string } => {
+      if (!isAdmin) return { ok: false, message: 'Доступно только администратору.' };
+      const needle = targetIdOrEmail.trim();
+      if (!needle) return { ok: false, message: 'Укажите ID пользователя или Email.' };
+      const lower = needle.toLowerCase();
+
+      const match = accounts.find(
+        (a) =>
+          a.id.toLowerCase() === lower ||
+          a.email.toLowerCase() === lower ||
+          a.username.toLowerCase() === lower
+      );
+
+      if (match) {
+        setAccounts((prev) =>
+          prev.map((a) => (a.id === match.id ? { ...a, plan } : a))
+        );
+        const msg = `Подписка ${plan} выдана пользователю ${match.username} (${match.email}, ID: ${match.id})`;
+        pushToast(`Подписка ${plan} выдана!`, `${match.username} · ${match.email}`, 'success');
+        return { ok: true, mode: 'applied', message: msg };
+      }
+
+      // If it looks like an email and user hasn't registered yet -> store pending auto-grant
+      if (lower.includes('@')) {
+        const grant: PendingSubscriptionGrant = {
+          id: `grant-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          email: lower,
+          plan,
+          grantedBy: user.username,
+          grantedAt: new Date().toISOString(),
+          note: note?.trim() || undefined,
+        };
+        setPendingGrants((prev) => [grant, ...prev.filter((g) => g.email.toLowerCase() !== lower)]);
+        const msg = `Подписка ${plan} зарезервирована за ${lower} — активируется автоматически при регистрации.`;
+        pushToast(`Подписка ${plan} зарезервирована`, lower, 'success');
+        return { ok: true, mode: 'pending', message: msg };
+      }
+
+      return {
+        ok: false,
+        message: `Пользователь с ID «${needle}» не найден. Проверьте ID или укажите email для отложенной выдачи.`,
+      };
+    },
+    [isAdmin, accounts, user.username, pushToast]
+  );
+
+  const adminRevokePendingGrant = useCallback(
+    (id: string) => {
+      if (!isAdmin) return;
+      setPendingGrants((prev) => prev.filter((g) => g.id !== id));
+      pushToast('Отложенная выдача отменена', undefined, 'info');
+    },
+    [isAdmin, pushToast]
   );
 
   // ==================== ADMIN AI API KEYS & VERIFICATION ENGINE ====================
@@ -1638,22 +1742,28 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
 
     const onMessage = async (event: MessageEvent) => {
       const msg = event.data;
-      if (!msg || msg.type !== 'TVRU_AI_REQUEST') return;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'TVRU_AI_REQUEST') return;
+      if (!event.origin || event.origin === 'null') return;
       const { requestId, apiKey, action, payload } = msg;
+      if (typeof action !== 'string' || (requestId !== undefined && (typeof requestId !== 'string' || requestId.length > 128))) {
+        return;
+      }
       let result: any = { ok: false, status: 400, error: 'Unknown action' };
       try {
-        if (action === 'status') result = bridge.status(apiKey);
-        else if (action === 'verifyIndicator') result = await bridge.verifyIndicator(apiKey, payload || {});
-        else if (action === 'listScripts') result = bridge.listScripts(apiKey);
-        else if (action === 'saveScript') result = bridge.saveScript(apiKey, payload || {});
+        if (action === 'status') result = bridge.status(String(apiKey || ''));
+        else if (action === 'verifyIndicator') result = await bridge.verifyIndicator(String(apiKey || ''), payload && typeof payload === 'object' ? payload : {});
+        else if (action === 'listScripts') result = bridge.listScripts(String(apiKey || ''));
+        else if (action === 'saveScript') result = bridge.saveScript(String(apiKey || ''), payload && typeof payload === 'object' ? payload : {});
         else if (action === 'openapi') result = bridge.getOpenApiSchema();
       } catch (err: any) {
         result = { ok: false, status: 500, error: err?.message || 'Internal error' };
       }
-      event.source?.postMessage(
-        { type: 'TVRU_AI_RESPONSE', requestId, data: result },
-        { targetOrigin: '*' } as any
-      );
+      if (event.source && 'postMessage' in event.source) {
+        (event.source as Window).postMessage(
+          { type: 'TVRU_AI_RESPONSE', requestId, data: result },
+          event.origin
+        );
+      }
     };
 
     window.addEventListener('message', onMessage);
@@ -1738,11 +1848,11 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
         addIdeaComment,
         publishIdea,
         accounts,
+        pendingGrants,
         user,
         isAdmin,
         loginWithCredentials,
         registerAccount,
-        loginAsAdminQuick,
         loginDemo,
         logout,
         updateProfile,
@@ -1750,6 +1860,8 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
         adminCreateUser,
         adminUpdateUser,
         adminDeleteUser,
+        adminGrantSubscription,
+        adminRevokePendingGrant,
         aiApiKeys,
         aiLogs,
         createAiApiKey,

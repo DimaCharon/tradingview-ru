@@ -222,6 +222,52 @@ export const SearchModal: React.FC = () => {
 
         {/* Results list */}
         <div className="overflow-y-auto divide-y divide-[#e0e3eb]/60 dark:divide-[#2a2e39]/60 flex-1">
+          {query.trim().length >= 2 &&
+            /^[A-Za-z0-9_.:!\-\/]{2,32}$/.test(query.trim()) &&
+            !results.some(
+              (r) =>
+                r.fullSymbol.toUpperCase() === query.trim().toUpperCase() ||
+                r.symbol.toUpperCase() === query.trim().toUpperCase()
+            ) && (
+              <div
+                onClick={() => {
+                  const raw = query.trim().toUpperCase().replace(/\//g, '');
+                  const full = raw.includes(':')
+                    ? raw
+                    : raw.endsWith('USDT')
+                    ? `BINANCE:${raw}`
+                    : /^[A-Z]{6}$/.test(raw)
+                    ? `FX:${raw}`
+                    : raw;
+                  handleSelect({
+                    fullSymbol: full,
+                    symbol: full.includes(':') ? full.split(':')[1] : full,
+                    description: 'Прямой тикер TradingView (любая биржа и пара)',
+                    exchange: full.includes(':') ? full.split(':')[0] : 'TV',
+                    type: 'stock',
+                  });
+                }}
+                className="px-5 py-2.5 flex items-center justify-between gap-3 cursor-pointer bg-[#2962ff]/5 hover:bg-[#2962ff]/12 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-7 h-7 rounded-full bg-[#2962ff] text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+                    TV
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-bold text-[#2962ff] truncate">
+                      Открыть {query.trim().toUpperCase()}
+                    </div>
+                    <div className="text-[11px] text-[#787b86] truncate">
+                      Открыть любую пару TradingView напрямую (формат БИРЖА:ТИКЕР или ТИКЕР)
+                    </div>
+                  </div>
+                </div>
+                <span className="text-[11px] px-2 py-0.5 rounded bg-[#2962ff] text-white font-semibold shrink-0">
+                  Открыть
+                </span>
+              </div>
+            )}
+
           {results.length === 0 && !loading ? (
             <div className="py-12 text-center text-[#787b86] text-[14px]">
               По запросу «{query}» инструменты не найдены. Попробуйте латинский тикер (SBER, BTC, AAPL, EURUSD).

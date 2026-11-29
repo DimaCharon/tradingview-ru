@@ -50,6 +50,7 @@ export const AccountPage: React.FC = () => {
     user,
     isAdmin,
     accounts,
+    pendingGrants,
     navigate,
     setAuthOpen,
     logout,
@@ -58,6 +59,8 @@ export const AccountPage: React.FC = () => {
     adminCreateUser,
     adminUpdateUser,
     adminDeleteUser,
+    adminGrantSubscription,
+    adminRevokePendingGrant,
     aiApiKeys,
     aiLogs,
     createAiApiKey,
@@ -111,13 +114,17 @@ export const AccountPage: React.FC = () => {
   const [testResult, setTestResult] = useState<AiVerifyIndicatorResponse | null>(null);
   const [snippetTab, setSnippetTab] = useState<SnippetTab>('curl');
 
-  // Admin Create User state
+  // Admin Create User + Grant Subscription by ID/Email state
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserPass, setNewUserPass] = useState('');
   const [newUserRole, setNewUserRole] = useState<AccountRole>('user');
   const [newUserPlan, setNewUserPlan] = useState<SubscriptionPlan>('Basic');
   const [adminUserErr, setAdminUserErr] = useState('');
+  const [grantTarget, setGrantTarget] = useState('');
+  const [grantPlan, setGrantPlan] = useState<SubscriptionPlan>('Premium');
+  const [grantNote, setGrantNote] = useState('');
+  const [grantFeedback, setGrantFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const activeSelectedKey = useMemo(
     () => aiApiKeys.find((k) => k.id === selectedKeyId) || aiApiKeys[0] || null,
@@ -310,7 +317,18 @@ window.postMessage({
                   {user.plan} {user.plan === 'Premium' ? '· Макс. подписка' : ''}
                 </span>
               </div>
-              <div className="text-xs sm:text-sm text-[#9598a1] truncate mt-0.5">{user.email}</div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs sm:text-sm text-[#9598a1] mt-0.5">
+                <span className="truncate">{user.email}</span>
+                <button
+                  type="button"
+                  onClick={() => copyText(user.id, 'my-uid', 'Ваш ID пользователя скопирован')}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 font-mono text-[11px] text-[#d1d4dc]"
+                  title="Нажмите, чтобы скопировать ваш ID пользователя"
+                >
+                  ID: {user.id}
+                  {copiedId === 'my-uid' ? <Check className="w-3 h-3 text-[#089981]" /> : <Copy className="w-3 h-3" />}
+                </button>
+              </div>
               {user.bio && <div className="text-xs text-[#d1d4dc] mt-1 line-clamp-1">{user.bio}</div>}
             </div>
           </div>
@@ -1109,9 +1127,110 @@ window.postMessage({
         </div>
       )}
 
-      {/* ==================== TAB 4: ADMIN USERS MANAGEMENT ==================== */}
+      {/* ==================== TAB 4: ADMIN USERS & SUBSCRIPTION GRANTS ==================== */}
       {tab === 'users' && isAdmin && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="space-y-5">
+          {/* Grant Subscription by User ID or Email */}
+          <div className="rounded-2xl bg-white dark:bg-[#1e222d] border border-[#2962ff]/35 p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold flex items-center gap-2">
+                  <Crown className="w-4 h-4 text-[#ff9800]" />
+                  Выдать подписку по ID пользователя или Email
+                </h2>
+                <p className="text-xs text-[#787b86] mt-0.5">
+                  Если пользователь уже зарегистрирован — подписка активируется мгновенно. Если указать ещё не зарегистрированный Email — подписка зарезервируется и включится автоматически сразу после регистрации.
+                </p>
+              </div>
+            </div>
+
+            {grantFeedback && (
+              <div
+                className={`p-2.5 rounded-lg text-xs border ${
+                  grantFeedback.ok
+                    ? 'bg-[#089981]/10 border-[#089981]/30 text-[#089981]'
+                    : 'bg-[#f23645]/10 border-[#f23645]/30 text-[#f23645]'
+                }`}
+              >
+                {grantFeedback.text}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const res = adminGrantSubscription(grantTarget, grantPlan, grantNote);
+                setGrantFeedback({ ok: res.ok, text: res.message });
+                if (res.ok) {
+                  setGrantTarget('');
+                  setGrantNote('');
+                }
+              }}
+              className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs"
+            >
+              <input
+                value={grantTarget}
+                onChange={(e) => setGrantTarget(e.target.value)}
+                placeholder="ID пользователя (acc-...) или Email (user@mail.ru)"
+                required
+                className="sm:col-span-5 h-9 px-3 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] outline-none focus:border-[#2962ff]"
+              />
+              <select
+                value={grantPlan}
+                onChange={(e) => setGrantPlan(e.target.value as SubscriptionPlan)}
+                className="sm:col-span-2 h-9 px-2.5 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] font-semibold"
+              >
+                {PRICING_PLANS.map((p) => (
+                  <option key={p.id} value={p.name}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                value={grantNote}
+                onChange={(e) => setGrantNote(e.target.value)}
+                placeholder="Комментарий (необяз.)"
+                className="sm:col-span-3 h-9 px-3 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] outline-none focus:border-[#2962ff]"
+              />
+              <button
+                type="submit"
+                className="sm:col-span-2 h-9 rounded-lg bg-[#2962ff] hover:bg-[#1e53e5] text-white font-semibold"
+              >
+                Выдать
+              </button>
+            </form>
+
+            {pendingGrants.length > 0 && (
+              <div className="pt-2 border-t border-[#e0e3eb] dark:border-[#2a2e39] space-y-1.5">
+                <div className="text-[11px] font-semibold text-[#787b86]">
+                  Ожидают регистрации ({pendingGrants.length}):
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {pendingGrants.map((g) => (
+                    <div
+                      key={g.id}
+                      className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#2962ff]/10 text-xs"
+                    >
+                      <span className="font-mono">{g.email}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[#2962ff] text-white text-[10px] font-bold">
+                        {g.plan}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => adminRevokePendingGrant(g.id)}
+                        className="text-[#f23645] hover:opacity-80"
+                        title="Отменить выдачу"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1190,10 +1309,10 @@ window.postMessage({
 
           <div className="lg:col-span-8 rounded-2xl bg-white dark:bg-[#1e222d] border border-[#e0e3eb] dark:border-[#2a2e39] p-5 overflow-x-auto">
             <h2 className="text-base font-bold mb-3">Все аккаунты ({accounts.length})</h2>
-            <table className="w-full min-w-[540px] text-xs">
+            <table className="w-full min-w-[600px] text-xs">
               <thead className="text-[#787b86] border-b border-[#e0e3eb] dark:border-[#2a2e39]">
                 <tr>
-                  <th className="py-2 text-left">Аккаунт</th>
+                  <th className="py-2 text-left">Аккаунт и ID</th>
                   <th className="py-2 text-left">Роль</th>
                   <th className="py-2 text-left">Подписка</th>
                   <th className="py-2 text-right">Действия</th>
@@ -1217,6 +1336,14 @@ window.postMessage({
                           )}
                         </div>
                         <div className="text-[11px] text-[#787b86]">{acc.email}</div>
+                        <button
+                          type="button"
+                          onClick={() => copyText(acc.id, acc.id, 'ID пользователя скопирован')}
+                          className="mt-0.5 inline-flex items-center gap-1 font-mono text-[10px] text-[#2962ff] hover:underline"
+                        >
+                          {acc.id}
+                          {copiedId === acc.id ? <Check className="w-3 h-3 text-[#089981]" /> : <Copy className="w-3 h-3" />}
+                        </button>
                       </td>
                       <td className="py-2.5">
                         <select
@@ -1262,6 +1389,7 @@ window.postMessage({
                 })}
               </tbody>
             </table>
+          </div>
           </div>
         </div>
       )}

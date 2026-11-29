@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,6 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const distDir = path.resolve(__dirname, '../dist');
 const aiStorePath = path.join(__dirname, '.ai-keys-store.json');
+const ADMIN_API_SECRET = process.env.ADMIN_API_SECRET || crypto.randomBytes(24).toString('hex');
 
 let pineEngine = null;
 try {
@@ -16,7 +18,95 @@ try {
 }
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Defensive Security Headers (Anti-XSS, Clickjacking, MIME-sniffing, Referrer leakage)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+});
+
+// Strict request payload cap (Anti-Body-Flood DoS)
+app.use(express.json({ limit: '256kb' }));
+
+// Timing-safe secret comparison (prevents timing side-channel attacks on tokens)
+function safeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Strict Symbol & Interval allowlist validation (prevents SSRF & upstream URL path injection)
+const SYMBOL_RE = /^[A-Za-z0-9_.:!\-\/]{1,40}$/;
+const ALLOWED_INTERVALS = new Set(['1', '5', '15', '30', '60', '240', 'D', 'W', 'M']);
+function sanitizeSymbol(raw, fallback = 'BINANCE:BTCUSDT') {
+  const s = String(raw || '').trim();
+  return SYMBOL_RE.test(s) ? s : fallback;
+}
+function sanitizeInterval(raw) {
+  const iv = String(raw || '60').trim();
+  return ALLOWED_INTERVALS.has(iv) ? iv : '60';
+}
+
+// Bounded Sliding-Window Anti-DDoS Rate Limiter (memory-capped against IP-rotation floods)
+function createRateLimiter({ windowMs, max, keyFn }) {
+  const buckets = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    if (buckets.size > 10_000) {
+      for (const [k, v] of buckets) {
+        if (now > v.resetAt) buckets.delete(k);
+        if (buckets.size <= 5_000) break;
+      }
+      if (buckets.size > 10_000) buckets.clear();
+    }
+    const key = keyFn(req);
+    let entry = buckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 0, resetAt: now + windowMs };
+      buckets.set(key, entry);
+    }
+    entry.count += 1;
+    const remaining = Math.max(0, max - entry.count);
+    res.setHeader('X-RateLimit-Limit', String(max));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(Math.ceil(entry.resetAt / 1000)));
+    if (entry.count > max) {
+      const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({
+        ok: false,
+        status: 429,
+        error: `Too Many Requests — rate limit exceeded. Retry after ${retrySec}s.`,
+      });
+    }
+    next();
+  };
+}
+
+// Global API IP limiter (120 req/min per IP) & strict Admin limiter (15 req/min per IP)
+app.use(
+  '/api',
+  createRateLimiter({
+    windowMs: 60_000,
+    max: 120,
+    keyFn: (req) => req.ip || req.socket?.remoteAddress || 'unknown',
+  })
+);
+app.use(
+  '/api/admin',
+  createRateLimiter({
+    windowMs: 60_000,
+    max: 15,
+    keyFn: (req) => `admin:${req.ip || req.socket?.remoteAddress || 'unknown'}`,
+  })
+);
 
 // Simple in-memory TTL cache
 const cache = new Map();
@@ -122,7 +212,7 @@ app.get('/api/search', async (req, res) => {
     if (exchange) params.set('exchange', exchange);
 
     const url = `https://symbol-search.tradingview.com/symbol_search/v3/?${params.toString()}`;
-    const resp = await fetch(url, { headers: TV_HEADERS });
+    const resp = await fetch(url, { headers: TV_HEADERS, signal: AbortSignal.timeout(10_000) });
     if (!resp.ok) throw new Error(`TV search HTTP ${resp.status}`);
     const data = await resp.json();
 
@@ -156,7 +246,7 @@ app.get('/api/search', async (req, res) => {
 app.post('/api/quotes', async (req, res) => {
   try {
     const rawSymbols = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
-    const symbols = [...new Set(rawSymbols.filter((s) => typeof s === 'string' && s.length > 0))].slice(0, 80);
+    const symbols = [...new Set(rawSymbols.filter((s) => typeof s === 'string' && SYMBOL_RE.test(s.trim())).map((s) => s.trim()))].slice(0, 80);
     if (!symbols.length) return res.json({ quotes: {} });
 
     const cacheKey = `quotes:${symbols.slice().sort().join(',')}`;
@@ -166,6 +256,7 @@ app.post('/api/quotes', async (req, res) => {
     const resp = await fetch('https://scanner.tradingview.com/global/scan', {
       method: 'POST',
       headers: { ...TV_HEADERS, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         symbols: { tickers: symbols, query: { types: [] } },
         columns: QUOTE_COLUMNS,
@@ -271,6 +362,7 @@ app.get('/api/scanner', async (req, res) => {
     const resp = await fetch(scanUrl, {
       method: 'POST',
       headers: { ...TV_HEADERS, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify(body),
     });
     if (!resp.ok) throw new Error(`TV scanner HTTP ${resp.status}`);
@@ -350,7 +442,7 @@ async function fetchBinanceCandles(ticker, interval, limit = 600) {
   const clean = ticker.replace(/\.P$/i, '').toUpperCase();
   const binIv = ivMap[interval] || '1h';
   const url = `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(clean)}&interval=${binIv}&limit=${limit}`;
-  const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
   if (!resp.ok) throw new Error(`Binance HTTP ${resp.status}`);
   const arr = await resp.json();
   return arr.map((k) => ({
@@ -381,7 +473,7 @@ async function fetchMoexCandles(ticker, interval) {
   };
   const mIv = moexIvMap[interval] || 24;
   const url = `http://iss.moex.com/iss/engines/stock/markets/${market}/securities/${encodeURIComponent(sec)}/candles.json?interval=${mIv}&iss.reverse=true&iss.meta=off`;
-  const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
   if (!resp.ok) throw new Error(`MOEX HTTP ${resp.status}`);
   const data = await resp.json();
   const cols = data?.candles?.columns || [];
@@ -432,7 +524,7 @@ async function fetchYahooCandles(fullSymbol, ticker, interval) {
   };
   const cfg = yMap[interval] || yMap.D;
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(mapped)}?interval=${cfg.iv}&range=${cfg.range}`;
-  const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
   if (!resp.ok) throw new Error(`Yahoo HTTP ${resp.status}`);
   const data = await resp.json();
   const res = data?.chart?.result?.[0];
@@ -460,7 +552,51 @@ async function fetchYahooCandles(fullSymbol, ticker, interval) {
   return interval === '240' ? aggregateCandles(candles, 4) : candles;
 }
 
-async function fetchCandlesData(fullSymbol, interval) {
+async function fetchOkxCandlesServer(ticker, interval) {
+  const clean = ticker.replace(/\.P$/i, '').toUpperCase();
+  const base = clean.replace(/(USDT|USDC|USD)$/, '');
+  const quote = clean.slice(base.length) || 'USDT';
+  const instId = `${base}-${quote === 'USD' ? 'USDT' : quote}`;
+  const barMap = { '1': '1m', '5': '5m', '15': '15m', '30': '30m', '60': '1H', '240': '4H', D: '1Dutc', W: '1Wutc', M: '1Mutc' };
+  const url = `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${barMap[interval] || '1H'}&limit=300`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!resp.ok) throw new Error(`OKX HTTP ${resp.status}`);
+  const data = await resp.json();
+  if (data?.code !== '0' || !Array.isArray(data.data)) throw new Error('OKX empty');
+  return data.data
+    .map((k) => ({
+      time: Math.floor(Number(k[0]) / 1000),
+      open: Number(k[1]),
+      high: Number(k[2]),
+      low: Number(k[3]),
+      close: Number(k[4]),
+      volume: Number(k[5] || 0),
+    }))
+    .reverse();
+}
+
+async function fetchKrakenFxServer(pair, interval) {
+  const kIv = { '1': 1, '5': 5, '15': 15, '30': 30, '60': 60, '240': 240, D: 1440, W: 10080, M: 21600 }[interval] || 60;
+  const url = `https://api.kraken.com/0/public/OHLC?pair=${encodeURIComponent(pair)}&interval=${kIv}`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!resp.ok) throw new Error(`Kraken HTTP ${resp.status}`);
+  const data = await resp.json();
+  const resObj = data?.result || {};
+  const dataKey = Object.keys(resObj).find((k) => k !== 'last');
+  if (!dataKey || !Array.isArray(resObj[dataKey])) throw new Error('Kraken empty');
+  return resObj[dataKey].map((k) => ({
+    time: Number(k[0]),
+    open: Number(k[1]),
+    high: Number(k[2]),
+    low: Number(k[3]),
+    close: Number(k[4]),
+    volume: Number(k[6] || 0),
+  }));
+}
+
+async function fetchCandlesData(rawSymbol, rawInterval) {
+  const fullSymbol = sanitizeSymbol(rawSymbol);
+  const interval = sanitizeInterval(rawInterval);
   const cacheKey = `candles:${fullSymbol}:${interval}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
@@ -468,16 +604,30 @@ async function fetchCandlesData(fullSymbol, interval) {
   const [exRaw, tickRaw] = fullSymbol.includes(':') ? fullSymbol.split(':') : ['', fullSymbol];
   const ex = exRaw.toUpperCase();
   const ticker = tickRaw.toUpperCase();
+  const krakenDirectFx = new Set(['USDJPY', 'EURUSD', 'GBPUSD', 'USDCHF', 'AUDUSD', 'USDCAD', 'EURGBP', 'EURJPY']);
 
   let candles = [];
   let source = '';
   try {
     if (ex === 'BINANCE' || ex === 'OKX' || ex === 'BYBIT' || ex === 'CRYPTO' || ticker.endsWith('USDT')) {
-      candles = await fetchBinanceCandles(ticker, interval, 600);
-      source = 'Binance Live OHLCV';
+      try {
+        candles = await fetchBinanceCandles(ticker, interval, 600);
+        source = 'Binance Live OHLCV';
+      } catch {
+        candles = await fetchOkxCandlesServer(ticker, interval);
+        source = 'OKX Live OHLCV';
+      }
     } else if (ex === 'RUS' || ex === 'MOEX') {
       candles = await fetchMoexCandles(ticker, interval);
       source = 'МосБиржа (MOEX ISS) Live OHLCV';
+    } else if (krakenDirectFx.has(ticker)) {
+      try {
+        candles = await fetchKrakenFxServer(ticker, interval);
+        source = 'Forex Live OHLCV (Kraken)';
+      } catch {
+        candles = await fetchYahooCandles(fullSymbol, ticker, interval);
+        source = 'Global Market Live OHLCV';
+      }
     } else {
       candles = await fetchYahooCandles(fullSymbol, ticker, interval);
       source = 'Global Market Live OHLCV';
@@ -498,8 +648,8 @@ async function fetchCandlesData(fullSymbol, interval) {
 }
 
 app.get('/api/candles', async (req, res) => {
-  const fullSymbol = String(req.query.symbol || 'BINANCE:BTCUSDT').trim();
-  const interval = String(req.query.interval || '60').trim();
+  const fullSymbol = sanitizeSymbol(req.query.symbol);
+  const interval = sanitizeInterval(req.query.interval);
   const payload = await fetchCandlesData(fullSymbol, interval);
   res.json(payload);
 });
@@ -521,6 +671,7 @@ function saveAiStore(store) {
 }
 
 let aiStore = loadAiStore();
+const aiKeyRateBuckets = new Map();
 
 // CORS middleware for external AI agents (ChatGPT Actions, Claude MCP, Python SDKs)
 app.use('/api/v1/ai', (req, res, next) => {
@@ -531,11 +682,23 @@ app.use('/api/v1/ai', (req, res, next) => {
   next();
 });
 
-// Admin key synchronization from Admin Dashboard
+// Protected Admin key synchronization (requires X-Admin-Secret verified with timingSafeEqual!)
 app.post('/api/admin/sync-keys', (req, res) => {
+  const providedSecret = String(req.headers['x-admin-secret'] || '').trim();
+  if (!safeEqualStr(providedSecret, ADMIN_API_SECRET)) {
+    return res.status(401).json({
+      ok: false,
+      status: 401,
+      error: 'Unauthorized: valid X-Admin-Secret header required',
+    });
+  }
   const incoming = Array.isArray(req.body?.keys) ? req.body.keys : null;
-  if (!incoming) return res.status(400).json({ ok: false, error: 'keys array required' });
-  aiStore.keys = incoming;
+  if (!incoming || incoming.length > 200) {
+    return res.status(400).json({ ok: false, error: 'Valid keys array (max 200) required' });
+  }
+  aiStore.keys = incoming.filter(
+    (k) => k && typeof k.key === 'string' && k.key.startsWith('tvru_ai_live_') && k.key.length >= 24
+  );
   saveAiStore(aiStore);
   res.json({ ok: true, count: aiStore.keys.length });
 });
@@ -555,7 +718,8 @@ function requireAiKey(requiredScope) {
         error: 'Missing Authorization: Bearer <tvru_ai_live_...> or X-API-Key header',
       });
     }
-    const matched = (aiStore.keys || []).find((k) => k.key === token);
+    // Timing-safe linear match against all active keys
+    const matched = (aiStore.keys || []).find((k) => safeEqualStr(k.key, token));
     if (!matched) {
       return res.status(401).json({ ok: false, status: 401, error: 'Invalid AI API key' });
     }
@@ -572,6 +736,25 @@ function requireAiKey(requiredScope) {
         error: `API key missing required scope: ${requiredScope}`,
       });
     }
+    // Enforce per-key rateLimitPerMin
+    const limitPerMin = Math.max(1, Math.min(600, Number(matched.rateLimitPerMin) || 60));
+    const now = Date.now();
+    let bucket = aiKeyRateBuckets.get(matched.id);
+    if (!bucket || now > bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + 60_000 };
+      aiKeyRateBuckets.set(matched.id, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > limitPerMin) {
+      const retrySec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({
+        ok: false,
+        status: 429,
+        error: `API key rate limit (${limitPerMin}/min) exceeded. Retry in ${retrySec}s.`,
+      });
+    }
+
     matched.requestCount = (matched.requestCount || 0) + 1;
     matched.lastUsedAt = new Date().toISOString();
     req.aiKey = matched;
@@ -638,14 +821,19 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
     if (!code || typeof code !== 'string' || !code.trim()) {
       return res.status(400).json({ ok: false, status: 400, error: 'Field "code" (Pine Script string) is required' });
     }
+    if (code.length > 100_000) {
+      return res.status(413).json({ ok: false, status: 413, error: 'Pine script exceeds maximum size (100 KB)' });
+    }
+    const safeSym = sanitizeSymbol(symbol);
+    const safeIv = sanitizeInterval(interval);
 
     const canBacktest = (req.aiKey.scopes || []).includes('pine:backtest');
-    const candleResp = await fetchCandlesData(String(symbol), String(interval));
+    const candleResp = await fetchCandlesData(safeSym, safeIv);
     const candles = candleResp.candles || [];
     const result = pineEngine.executePineScript(code, candles, {
-      symbol: String(symbol),
-      interval: String(interval),
-      inputOverrides,
+      symbol: safeSym,
+      interval: safeIv,
+      inputOverrides: inputOverrides && typeof inputOverrides === 'object' ? inputOverrides : {},
     });
 
     const errorsCount = result.validation.filter((v) => v.severity === 'error').length + (result.ok ? 0 : 1);
@@ -748,7 +936,12 @@ app.get('/api/v1/ai/scripts', requireAiKey('scripts:read'), (_req, res) => {
 
 app.post('/api/v1/ai/scripts', requireAiKey('scripts:write'), (req, res) => {
   const { name, code } = req.body || {};
-  if (!name || !code) return res.status(400).json({ ok: false, error: 'name and code are required' });
+  if (typeof name !== 'string' || typeof code !== 'string' || !name.trim() || !code.trim()) {
+    return res.status(400).json({ ok: false, error: 'name and code strings are required' });
+  }
+  if (name.length > 120 || code.length > 100_000) {
+    return res.status(413).json({ ok: false, error: 'Script name (max 120 chars) or code (max 100 KB) too large' });
+  }
   const item = {
     id: `aiscr-${Date.now()}`,
     name: String(name),

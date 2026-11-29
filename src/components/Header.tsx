@@ -299,12 +299,12 @@ export const Header: React.FC = () => {
               )}
             </div>
 
-            {/* Брокеры */}
+            {/* Демо-счёт */}
             <button
-              onClick={() => go('/brokers')}
-              className={navBtnClass(pathname === '/brokers')}
+              onClick={() => go('/demo')}
+              className={navBtnClass(pathname === '/demo' || pathname === '/brokers')}
             >
-              Брокеры
+              Демо-счёт
             </button>
 
             {/* Тарифы / Ещё */}
@@ -477,7 +477,7 @@ export const Header: React.FC = () => {
             { label: 'Календари', to: '/calendar' },
             { label: 'Торговые идеи', to: '/ideas' },
             { label: 'Скрипты Pine', to: '/scripts' },
-            { label: 'Брокеры', to: '/brokers' },
+            { label: 'Демо-счёт (Торговля)', to: '/demo' },
             { label: 'Тарифы (Black Friday -80%)', to: '/pricing' },
           ].map((item) => (
             <button

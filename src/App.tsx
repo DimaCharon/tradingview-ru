@@ -53,7 +53,7 @@ const AppRouter: React.FC = () => {
     page = <IdeasPage />;
   } else if (pathname === '/scripts') {
     page = <ScriptsPage />;
-  } else if (pathname === '/brokers') {
+  } else if (pathname === '/brokers' || pathname === '/demo') {
     page = <BrokersPage />;
   } else if (pathname === '/pricing') {
     page = <PricingPage />;

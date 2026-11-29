@@ -1518,7 +1518,7 @@ export const BottomDrawer: React.FC<BottomDrawerProps> = ({
                       Капитал: <strong>${equity.toLocaleString('en-US', { maximumFractionDigits: 0 })}</strong>
                     </span>
                     <button
-                      onClick={resetPaperAccount}
+                      onClick={() => resetPaperAccount()}
                       className="flex items-center gap-1 text-[#787b86] hover:text-[#2962ff]"
                     >
                       <RotateCcw className="w-3 h-3" /> Сброс

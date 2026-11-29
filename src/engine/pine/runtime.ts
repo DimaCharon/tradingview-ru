@@ -1615,8 +1615,12 @@ export function executePineScript(
   }
 
   // ==================== MAIN BAR-BY-BAR LOOP ====================
+  const deadlineMs = performance.now() + 1500;
   try {
     for (let i = 0; i < N; i++) {
+      if ((i & 31) === 0 && performance.now() > deadlineMs) {
+        throw new Error('Превышен лимит времени выполнения Pine-скрипта (1.5 сек)');
+      }
       currentBar = i;
 
       // Propagate `var` state from previous bar before executing body

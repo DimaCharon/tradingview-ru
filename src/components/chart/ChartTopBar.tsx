@@ -132,7 +132,7 @@ export const ChartTopBar: React.FC<ChartTopBarProps> = ({
                 { label: 'Календари', to: '/calendar', icon: <Calendar className="w-4 h-4" /> },
                 { label: 'Торговые идеи', to: '/ideas', icon: <Lightbulb className="w-4 h-4" /> },
                 { label: 'Скрипты Pine', to: '/scripts', icon: <Code2 className="w-4 h-4" /> },
-                { label: 'Брокеры', to: '/brokers', icon: <Building2 className="w-4 h-4" /> },
+                { label: 'Демо-счёт (Торговля)', to: '/demo', icon: <Building2 className="w-4 h-4" /> },
               ].map((item) => (
                 <button
                   key={item.to}

@@ -168,6 +168,15 @@ export interface UserProfile {
   createdAt?: string;
 }
 
+export interface PendingSubscriptionGrant {
+  id: string;
+  email: string;
+  plan: SubscriptionPlan;
+  grantedBy: string;
+  grantedAt: string;
+  note?: string;
+}
+
 export interface AiApiKey {
   id: string;
   name: string;

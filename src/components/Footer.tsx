@@ -60,8 +60,8 @@ export const Footer: React.FC = () => {
             <ul className="space-y-2 text-[13px]">
               <li><button onClick={() => navigate('/ideas')} className="hover:text-[#2962ff]">Торговые идеи</button></li>
               <li><button onClick={() => navigate('/scripts')} className="hover:text-[#2962ff]">Индикаторы сообщества</button></li>
-              <li><button onClick={() => navigate('/brokers')} className="hover:text-[#2962ff]">Брокеры</button></li>
-              <li><button onClick={() => navigate('/chart')} className="hover:text-[#2962ff]">Симулятор торговли</button></li>
+              <li><button onClick={() => navigate('/demo')} className="hover:text-[#2962ff]">Демо-счёт (Торговля)</button></li>
+              <li><button onClick={() => navigate('/chart')} className="hover:text-[#2962ff]">Суперграфики Pine</button></li>
               <li><button onClick={() => navigate('/pricing')} className="hover:text-[#2962ff]">Тарифные планы</button></li>
             </ul>
           </div>
@@ -72,8 +72,8 @@ export const Footer: React.FC = () => {
               О платформе
             </h4>
             <ul className="space-y-2 text-[13px]">
-              <li><button onClick={() => navigate('/pricing')} className="hover:text-[#2962ff]">Black Friday — скидки до 80%</button></li>
-              <li><button onClick={() => navigate('/brokers')} className="hover:text-[#2962ff]">Интеграция с брокерами</button></li>
+              <li><button onClick={() => navigate('/pricing')} className="hover:text-[#2962ff]">Тарифы и подписки</button></li>
+              <li><button onClick={() => navigate('/demo')} className="hover:text-[#2962ff]">Открыть демо-счёт</button></li>
               <li><a href="https://ru.tradingview.com/widget-docs/" target="_blank" rel="noreferrer" className="hover:text-[#2962ff]">Официальные виджеты TradingView</a></li>
               <li><a href="https://ru.tradingview.com/" target="_blank" rel="noreferrer" className="hover:text-[#2962ff]">Оригинал ru.tradingview.com</a></li>
             </ul>
