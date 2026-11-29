@@ -8,14 +8,50 @@ export function isStaticHosting(): boolean {
   return host.endsWith('github.io') || host.endsWith('pages.dev') || host.endsWith('netlify.app');
 }
 
-function fetchWithTimeout(url: string, timeoutMs = 7000, signal?: AbortSignal): Promise<Response> {
+function fetchWithTimeout(url: string, timeoutMs = 8000, signal?: AbortSignal, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   if (signal) {
     if (signal.aborted) controller.abort();
     else signal.addEventListener('abort', () => controller.abort(), { once: true });
   }
-  return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(timer));
+  return fetch(url, { ...(init || {}), signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
+export function mergeCandlesHistory(older: OHLCVCandle[], existing: OHLCVCandle[]): OHLCVCandle[] {
+  const byTime = new Map<number, OHLCVCandle>();
+  for (const c of older) {
+    if (Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0) {
+      byTime.set(c.time, c);
+    }
+  }
+  for (const c of existing) {
+    if (Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0) {
+      byTime.set(c.time, c);
+    }
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
+
+function filterBefore(candles: OHLCVCandle[], beforeSec?: number): OHLCVCandle[] {
+  const dedup = mergeCandlesHistory(candles, []);
+  if (!beforeSec) return dedup;
+  return dedup.filter((c) => c.time < beforeSec);
+}
+
+function intervalToSeconds(interval: string): number {
+  const map: Record<string, number> = {
+    '1': 60,
+    '5': 300,
+    '15': 900,
+    '30': 1800,
+    '60': 3600,
+    '240': 14400,
+    D: 86400,
+    W: 604800,
+    M: 2592000,
+  };
+  return map[interval] || 3600;
 }
 
 function aggregateCandles(candles: OHLCVCandle[], factor: number): OHLCVCandle[] {
@@ -36,7 +72,251 @@ function aggregateCandles(candles: OHLCVCandle[], factor: number): OHLCVCandle[]
   return out;
 }
 
-// ==================== LIVE KRAKEN FX & CRYPTO OHLCV (CORS-ENABLED, 720 CANDLES!) ====================
+function combineLegCandles(
+  c1: OHLCVCandle[],
+  c2: OHLCVCandle[],
+  op: 'mul' | 'div'
+): OHLCVCandle[] {
+  if (!c1.length || !c2.length) return [];
+  const map2 = new Map(c2.map((c) => [c.time, c]));
+  const out: OHLCVCandle[] = [];
+  for (const a of c1) {
+    const b = map2.get(a.time);
+    if (!b || b.close <= 0 || b.open <= 0 || b.low <= 0 || b.high <= 0) continue;
+    const calc = (x: number, y: number) => (op === 'mul' ? x * y : x / y);
+    const open = calc(a.open, b.open);
+    const close = calc(a.close, b.close);
+    const hVal = op === 'mul' ? a.high * b.high : a.high / b.low;
+    const lVal = op === 'mul' ? a.low * b.low : a.low / b.high;
+    out.push({
+      time: a.time,
+      open,
+      high: Math.max(open, close, hVal),
+      low: Math.min(open, close, lVal),
+      close,
+      volume: a.volume + b.volume,
+    });
+  }
+  return out;
+}
+
+function invertCandles(candles: OHLCVCandle[]): OHLCVCandle[] {
+  return candles
+    .filter((c) => c.open > 0 && c.high > 0 && c.low > 0 && c.close > 0)
+    .map((c) => ({
+      time: c.time,
+      open: 1 / c.open,
+      high: 1 / c.low,
+      low: 1 / c.high,
+      close: 1 / c.close,
+      volume: c.volume,
+    }));
+}
+
+// ==================== LIVE BITSTAMP OHLCV (CORS *, 1000 BARS/PAGE, MULTI-YEAR FX & CRYPTO!) ====================
+async function fetchBitstampCandles(
+  pair: string,
+  interval: string,
+  beforeSec?: number,
+  limit = 1000
+): Promise<OHLCVCandle[]> {
+  const stepMap: Record<string, number> = {
+    '1': 60,
+    '5': 300,
+    '15': 900,
+    '30': 1800,
+    '60': 3600,
+    '240': 14400,
+    D: 86400,
+    W: 86400,
+    M: 86400,
+  };
+  const step = stepMap[interval] || 3600;
+  const endSec = beforeSec ? Math.floor(beforeSec - 1) : Math.floor(Date.now() / 1000);
+  const url = `https://www.bitstamp.net/api/v2/ohlc/${encodeURIComponent(pair.toLowerCase())}/?step=${step}&limit=${limit}&end=${endSec}`;
+  const resp = await fetchWithTimeout(url, 8000);
+  if (!resp.ok) return [];
+  const data = await resp.json();
+  const rows = data?.data?.ohlc;
+  if (!Array.isArray(rows) || !rows.length) return [];
+  let parsed: OHLCVCandle[] = rows
+    .map((k: any) => ({
+      time: Number(k.timestamp),
+      open: Number(k.open),
+      high: Number(k.high),
+      low: Number(k.low),
+      close: Number(k.close),
+      volume: Number(k.volume || 0),
+    }))
+    .filter((c: OHLCVCandle) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0);
+
+  if (interval === 'W') parsed = aggregateCandles(parsed, 7);
+  if (interval === 'M') parsed = aggregateCandles(parsed, 30);
+  return filterBefore(parsed, beforeSec);
+}
+
+// ==================== LIVE BINANCE VISION OHLCV (CORS *, 1000 BARS/PAGE, BACK TO 2017!) ====================
+async function fetchBinanceVisionCandles(
+  binTicker: string,
+  interval: string,
+  beforeSec?: number,
+  limit = 1000
+): Promise<OHLCVCandle[]> {
+  const ivMap: Record<string, string> = {
+    '1': '1m',
+    '5': '5m',
+    '15': '15m',
+    '30': '30m',
+    '60': '1h',
+    '240': '4h',
+    D: '1d',
+    W: '1w',
+    M: '1M',
+  };
+  const binIv = ivMap[interval] || '1h';
+  const endParam = beforeSec ? `&endTime=${Math.floor((beforeSec - 1) * 1000)}` : '';
+  const url = `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(binTicker)}&interval=${binIv}&limit=${limit}${endParam}`;
+  const resp = await fetchWithTimeout(url, 8000);
+  if (!resp.ok) return [];
+  const arr = await resp.json();
+  if (!Array.isArray(arr)) return [];
+  const parsed: OHLCVCandle[] = arr.map((k: any) => ({
+    time: Math.floor(Number(k[0]) / 1000),
+    open: Number(k[1]),
+    high: Number(k[2]),
+    low: Number(k[3]),
+    close: Number(k[4]),
+    volume: Number(k[5]),
+  }));
+  return filterBefore(parsed, beforeSec);
+}
+
+// ==================== LIVE OKX OHLCV + HISTORY-CANDLES (RF WITHOUT VPN + MULTI-YEAR!) ====================
+async function fetchOkxCandles(
+  instId: string,
+  interval: string,
+  beforeSec?: number,
+  pages = 2
+): Promise<OHLCVCandle[]> {
+  const okxIvMap: Record<string, string> = {
+    '1': '1m',
+    '5': '5m',
+    '15': '15m',
+    '30': '30m',
+    '60': '1H',
+    '240': '4H',
+    D: '1Dutc',
+    W: '1Wutc',
+    M: '1Mutc',
+  };
+  const bar = okxIvMap[interval] || '1H';
+  let cursorMs = beforeSec ? Math.floor(beforeSec * 1000) : null;
+  let all: OHLCVCandle[] = [];
+
+  for (let p = 0; p < pages; p++) {
+    const endpoint = cursorMs ? 'history-candles' : 'candles';
+    const afterPart = cursorMs ? `&after=${cursorMs}` : '';
+    const url = `https://www.okx.com/api/v5/market/${endpoint}?instId=${encodeURIComponent(instId)}&bar=${bar}&limit=300${afterPart}`;
+    const resp = await fetchWithTimeout(url, 7500);
+    if (!resp.ok) break;
+    const data = await resp.json();
+    if (data?.code !== '0' || !Array.isArray(data.data) || !data.data.length) break;
+    const chunk: OHLCVCandle[] = data.data
+      .map((k: any) => ({
+        time: Math.floor(Number(k[0]) / 1000),
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+        volume: Number(k[5] || 0),
+      }))
+      .reverse();
+    all = mergeCandlesHistory(chunk, all);
+    if (!chunk.length) break;
+    cursorMs = chunk[0].time * 1000;
+    if (chunk.length < 50) break;
+  }
+  return filterBefore(all, beforeSec);
+}
+
+// ==================== LIVE BITGET HISTORY-CANDLES (CORS *, EXTRA GLOBAL/RF FAILOVER!) ====================
+async function fetchBitgetCandles(
+  symbol: string,
+  interval: string,
+  beforeSec?: number
+): Promise<OHLCVCandle[]> {
+  const ivMap: Record<string, string> = {
+    '1': '1min',
+    '5': '5min',
+    '15': '15min',
+    '30': '30min',
+    '60': '1h',
+    '240': '4h',
+    D: '1day',
+    W: '1week',
+    M: '1M',
+  };
+  const gran = ivMap[interval] || '1h';
+  const endMs = beforeSec ? Math.floor((beforeSec - 1) * 1000) : Date.now();
+  const url = `https://api.bitget.com/api/v2/spot/market/history-candles?symbol=${encodeURIComponent(symbol)}&granularity=${gran}&endTime=${endMs}&limit=200`;
+  const resp = await fetchWithTimeout(url, 7000);
+  if (!resp.ok) return [];
+  const data = await resp.json();
+  if (data?.code !== '00000' || !Array.isArray(data.data)) return [];
+  const parsed: OHLCVCandle[] = data.data.map((k: any) => ({
+    time: Math.floor(Number(k[0]) / 1000),
+    open: Number(k[1]),
+    high: Number(k[2]),
+    low: Number(k[3]),
+    close: Number(k[4]),
+    volume: Number(k[5] || 0),
+  }));
+  return filterBefore(parsed, beforeSec);
+}
+
+// ==================== LIVE COINBASE OHLCV (CORS *, INFINITE START/END PAGINATION!) ====================
+async function fetchCoinbaseCandles(
+  product: string,
+  interval: string,
+  beforeSec?: number
+): Promise<OHLCVCandle[]> {
+  const gMap: Record<string, number> = {
+    '1': 60,
+    '5': 300,
+    '15': 900,
+    '30': 900,
+    '60': 3600,
+    '240': 21600,
+    D: 86400,
+    W: 86400,
+    M: 86400,
+  };
+  const gran = gMap[interval] || 3600;
+  const endSec = beforeSec ? Math.floor(beforeSec - 1) : Math.floor(Date.now() / 1000);
+  const startSec = endSec - gran * 290;
+  const qs = `granularity=${gran}&start=${encodeURIComponent(new Date(startSec * 1000).toISOString())}&end=${encodeURIComponent(new Date(endSec * 1000).toISOString())}`;
+  const url = `https://api.exchange.coinbase.com/products/${encodeURIComponent(product)}/candles?${qs}`;
+  const resp = await fetchWithTimeout(url, 7500);
+  if (!resp.ok) return [];
+  const arr = await resp.json();
+  if (!Array.isArray(arr)) return [];
+  let parsed: OHLCVCandle[] = arr
+    .map((k: any) => ({
+      time: Number(k[0]),
+      low: Number(k[1]),
+      high: Number(k[2]),
+      open: Number(k[3]),
+      close: Number(k[4]),
+      volume: Number(k[5] || 0),
+    }))
+    .reverse();
+  if (interval === '30') parsed = aggregateCandles(parsed, 2);
+  if (interval === 'W') parsed = aggregateCandles(parsed, 7);
+  if (interval === 'M') parsed = aggregateCandles(parsed, 30);
+  return filterBefore(parsed, beforeSec);
+}
+
+// ==================== LIVE KRAKEN OHLC + HISTORICAL TRADES AGGREGATOR ====================
 const KRAKEN_DIRECT_FX: Record<string, string> = {
   USDJPY: 'USDJPY',
   EURUSD: 'EURUSD',
@@ -51,7 +331,6 @@ const KRAKEN_DIRECT_FX: Record<string, string> = {
   PAXGUSD: 'PAXGUSD',
 };
 
-// Exact 2-leg live Forex cross synthesis from real Kraken live legs!
 const KRAKEN_FX_CROSSES: Record<string, { leg1: string; leg2: string; op: 'mul' | 'div' }> = {
   GBPJPY: { leg1: 'GBPUSD', leg2: 'USDJPY', op: 'mul' },
   AUDJPY: { leg1: 'AUDUSD', leg2: 'USDJPY', op: 'mul' },
@@ -82,7 +361,7 @@ async function fetchKrakenCandles(pair: string, interval: string): Promise<OHLCV
   };
   const kIv = kIvMap[interval] || 60;
   const url = `https://api.kraken.com/0/public/OHLC?pair=${encodeURIComponent(pair)}&interval=${kIv}`;
-  const resp = await fetchWithTimeout(url, 7000);
+  const resp = await fetchWithTimeout(url, 7500);
   if (!resp.ok) return [];
   const data = await resp.json();
   if (Array.isArray(data?.error) && data.error.length > 0) return [];
@@ -101,135 +380,72 @@ async function fetchKrakenCandles(pair: string, interval: string): Promise<OHLCV
     .filter((c: OHLCVCandle) => Number.isFinite(c.time) && Number.isFinite(c.close));
 }
 
-async function fetchKrakenCrossCandles(
-  crossCode: string,
-  interval: string
+// Reconstruct historical OHLCV bars from real Kraken historical trades before `beforeSec`
+async function fetchKrakenTradesHistory(
+  pair: string,
+  interval: string,
+  beforeSec: number
 ): Promise<OHLCVCandle[]> {
-  const def = KRAKEN_FX_CROSSES[crossCode];
-  if (!def) return [];
-  const [c1, c2] = await Promise.all([
-    fetchKrakenCandles(def.leg1, interval),
-    fetchKrakenCandles(def.leg2, interval),
-  ]);
-  if (!c1.length || !c2.length) return [];
-  const map2 = new Map(c2.map((c) => [c.time, c]));
-  const out: OHLCVCandle[] = [];
-  for (const a of c1) {
-    const b = map2.get(a.time);
-    if (!b || b.close <= 0 || b.open <= 0 || b.low <= 0 || b.high <= 0) continue;
-    const calc = (x: number, y: number) => (def.op === 'mul' ? x * y : x / y);
-    const open = calc(a.open, b.open);
-    const close = calc(a.close, b.close);
-    const hVal = def.op === 'mul' ? a.high * b.high : a.high / b.low;
-    const lVal = def.op === 'mul' ? a.low * b.low : a.low / b.high;
-    out.push({
-      time: a.time,
-      open,
-      high: Math.max(open, close, hVal),
-      low: Math.min(open, close, lVal),
-      close,
-      volume: a.volume + b.volume,
-    });
+  const step = intervalToSeconds(interval);
+  const targetSpan = Math.min(86400 * 30, Math.max(step * 250, 3600 * 24));
+  const startSec = Math.max(1577836800, beforeSec - targetSpan);
+  let sinceNs = String(Math.floor(startSec) * 1_000_000_000);
+  const buckets = new Map<number, OHLCVCandle>();
+
+  for (let page = 0; page < 4; page++) {
+    const url = `https://api.kraken.com/0/public/Trades?pair=${encodeURIComponent(pair)}&since=${sinceNs}&count=1000`;
+    const resp = await fetchWithTimeout(url, 7500);
+    if (!resp.ok) break;
+    const data = await resp.json();
+    if (Array.isArray(data?.error) && data.error.length > 0) break;
+    const resObj = data?.result || {};
+    const key = Object.keys(resObj).find((k) => k !== 'last');
+    const rows = key ? resObj[key] : [];
+    if (!Array.isArray(rows) || !rows.length) break;
+
+    let hitCutoff = false;
+    for (const tr of rows) {
+      const price = Number(tr[0]);
+      const vol = Number(tr[1] || 0);
+      const ts = Number(tr[2]);
+      if (!Number.isFinite(price) || !Number.isFinite(ts) || price <= 0) continue;
+      if (ts >= beforeSec) {
+        hitCutoff = true;
+        break;
+      }
+      const bTime = Math.floor(ts / step) * step;
+      const cur = buckets.get(bTime);
+      if (!cur) {
+        buckets.set(bTime, { time: bTime, open: price, high: price, low: price, close: price, volume: vol });
+      } else {
+        cur.high = Math.max(cur.high, price);
+        cur.low = Math.min(cur.low, price);
+        cur.close = price;
+        cur.volume += vol;
+      }
+    }
+    if (hitCutoff || !resObj.last || resObj.last === sinceNs) break;
+    sinceNs = String(resObj.last);
   }
-  return out;
+  return filterBefore(Array.from(buckets.values()), beforeSec);
 }
 
-// ==================== LIVE OKX OHLCV (WORKS IN RUSSIA WITHOUT VPN + GLOBALLY!) ====================
-async function fetchOkxCandles(instId: string, interval: string): Promise<OHLCVCandle[]> {
-  const okxIvMap: Record<string, string> = {
-    '1': '1m',
-    '5': '5m',
-    '15': '15m',
-    '30': '30m',
-    '60': '1H',
-    '240': '4H',
-    D: '1Dutc',
-    W: '1Wutc',
-    M: '1Mutc',
-  };
-  const bar = okxIvMap[interval] || '1H';
-  const url = `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${bar}&limit=300`;
-  const resp = await fetchWithTimeout(url, 6500);
-  if (!resp.ok) return [];
-  const data = await resp.json();
-  if (data?.code !== '0' || !Array.isArray(data.data)) return [];
-  return data.data
-    .map((k: any) => ({
-      time: Math.floor(Number(k[0]) / 1000),
-      open: Number(k[1]),
-      high: Number(k[2]),
-      low: Number(k[3]),
-      close: Number(k[4]),
-      volume: Number(k[5] || 0),
-    }))
-    .reverse();
-}
-
-// ==================== LIVE BINANCE VISION OHLCV ====================
-async function fetchBinanceVisionCandles(binTicker: string, interval: string): Promise<OHLCVCandle[]> {
-  const ivMap: Record<string, string> = {
-    '1': '1m',
-    '5': '5m',
-    '15': '15m',
-    '30': '30m',
-    '60': '1h',
-    '240': '4h',
-    D: '1d',
-    W: '1w',
-    M: '1M',
-  };
-  const binIv = ivMap[interval] || '1h';
-  const url = `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(binTicker)}&interval=${binIv}&limit=600`;
-  const resp = await fetchWithTimeout(url, 6500);
-  if (!resp.ok) return [];
-  const arr = await resp.json();
-  if (!Array.isArray(arr)) return [];
-  return arr.map((k: any) => ({
-    time: Math.floor(Number(k[0]) / 1000),
-    open: Number(k[1]),
-    high: Number(k[2]),
-    low: Number(k[3]),
-    close: Number(k[4]),
-    volume: Number(k[5]),
-  }));
-}
-
-// ==================== LIVE COINBASE OHLCV FAILOVER ====================
-async function fetchCoinbaseCandles(product: string, interval: string): Promise<OHLCVCandle[]> {
-  const gMap: Record<string, number> = {
-    '1': 60,
-    '5': 300,
-    '15': 900,
-    '30': 900,
-    '60': 3600,
-    '240': 21600,
-    D: 86400,
-    W: 86400,
-    M: 86400,
-  };
-  const gran = gMap[interval] || 3600;
-  const url = `https://api.exchange.coinbase.com/products/${encodeURIComponent(product)}/candles?granularity=${gran}`;
-  const resp = await fetchWithTimeout(url, 6500);
-  if (!resp.ok) return [];
-  const arr = await resp.json();
-  if (!Array.isArray(arr)) return [];
-  return arr
-    .map((k: any) => ({
-      time: Number(k[0]),
-      low: Number(k[1]),
-      high: Number(k[2]),
-      open: Number(k[3]),
-      close: Number(k[4]),
-      volume: Number(k[5] || 0),
-    }))
-    .reverse();
-}
-
-// ==================== LIVE FRANKFURTER ECB HISTORICAL FX (30+ CURRENCIES!) ====================
-async function fetchFrankfurterFxCandles(base: string, quote: string): Promise<OHLCVCandle[]> {
-  const fromDate = new Date(Date.now() - 365 * 86400_000).toISOString().slice(0, 10);
-  const url = `https://api.frankfurter.app/${fromDate}..?from=${encodeURIComponent(base)}&to=${encodeURIComponent(quote)}`;
-  const resp = await fetchWithTimeout(url, 6500);
+// ==================== LIVE FRANKFURTER ECB MULTI-YEAR DAILY FX (1999..TODAY!) ====================
+async function fetchFrankfurterFxCandles(
+  base: string,
+  quote: string,
+  interval: string,
+  beforeSec?: number
+): Promise<OHLCVCandle[]> {
+  const endMs = beforeSec ? (beforeSec - 86400) * 1000 : Date.now();
+  const minEpochMs = Date.parse('1999-01-04T00:00:00Z');
+  if (endMs <= minEpochMs) return [];
+  const spanDays = interval === 'M' ? 3650 : interval === 'W' ? 2190 : 1095;
+  const startMs = Math.max(minEpochMs, endMs - spanDays * 86400_000);
+  const fromDate = new Date(startMs).toISOString().slice(0, 10);
+  const toDate = new Date(endMs).toISOString().slice(0, 10);
+  const url = `https://api.frankfurter.app/${fromDate}..${toDate}?from=${encodeURIComponent(base)}&to=${encodeURIComponent(quote)}`;
+  const resp = await fetchWithTimeout(url, 7500);
   if (!resp.ok) return [];
   const data = await resp.json();
   const rates = data?.rates || {};
@@ -251,15 +467,212 @@ async function fetchFrankfurterFxCandles(base: string, quote: string): Promise<O
     });
     prevClose = val;
   }
-  return out;
+  const agg = interval === 'W' ? aggregateCandles(out, 5) : interval === 'M' ? aggregateCandles(out, 21) : out;
+  return filterBefore(agg, beforeSec);
 }
 
-// ==================== LIVE MOEX ISS OHLCV (RUSSIA-NATIVE, NO VPN NEEDED!) ====================
+// ==================== MULTI-YEAR PAGINATABLE FOREX ENGINE (1000 BARS/PAGE!) ====================
+async function fetchPaginatedFxLeg(
+  pair: string,
+  interval: string,
+  beforeSec?: number
+): Promise<{ candles: OHLCVCandle[]; source: string } | null> {
+  // 1. EURUSD: Binance EURUSDT (1000/page) -> Bitstamp eurusd (1000/page) -> OKX 1/USDT-EUR -> Coinbase
+  if (pair === 'EURUSD') {
+    try {
+      const b = await fetchBinanceVisionCandles('EURUSDT', interval, beforeSec, 1000);
+      if (b.length > 0) return { candles: b, source: 'Forex Live History (Binance EUR/USD)' };
+    } catch {}
+    try {
+      const bs = await fetchBitstampCandles('eurusd', interval, beforeSec, 1000);
+      if (bs.length > 0) return { candles: bs, source: 'Forex Live History (Bitstamp)' };
+    } catch {}
+    try {
+      const okx = await fetchOkxCandles('USDT-EUR', interval, beforeSec, 2);
+      if (okx.length > 0) return { candles: invertCandles(okx), source: 'Forex Live History (OKX)' };
+    } catch {}
+    try {
+      const cb = await fetchCoinbaseCandles('USDT-EUR', interval, beforeSec);
+      if (cb.length > 0) return { candles: invertCandles(cb), source: 'Forex Live History (Coinbase)' };
+    } catch {}
+    if (!beforeSec) {
+      const kr = await fetchKrakenCandles('EURUSD', interval);
+      if (kr.length > 0) return { candles: kr, source: 'Forex Live OHLCV (Kraken)' };
+    }
+    return null;
+  }
+
+  // 2. GBPUSD: Bitstamp gbpusd (1000/page, multi-year!) -> Coinbase 1/USDT-GBP -> Kraken
+  if (pair === 'GBPUSD') {
+    try {
+      const bs = await fetchBitstampCandles('gbpusd', interval, beforeSec, 1000);
+      if (bs.length > 0) return { candles: bs, source: 'Forex Live History (Bitstamp)' };
+    } catch {}
+    try {
+      const cb = await fetchCoinbaseCandles('USDT-GBP', interval, beforeSec);
+      if (cb.length > 0) return { candles: invertCandles(cb), source: 'Forex Live History (Coinbase)' };
+    } catch {}
+    if (!beforeSec) {
+      const kr = await fetchKrakenCandles('GBPUSD', interval);
+      if (kr.length > 0) return { candles: kr, source: 'Forex Live OHLCV (Kraken)' };
+    }
+    return null;
+  }
+
+  // 3. EURGBP: Bitstamp eurusd / gbpusd (1000/page, continuous multi-year!) -> Coinbase -> Kraken
+  if (pair === 'EURGBP') {
+    try {
+      const [eur, gbp] = await Promise.all([
+        fetchBitstampCandles('eurusd', interval, beforeSec, 1000),
+        fetchBitstampCandles('gbpusd', interval, beforeSec, 1000),
+      ]);
+      const cross = combineLegCandles(eur, gbp, 'div');
+      if (cross.length > 0) return { candles: cross, source: 'Forex Live History (Bitstamp EUR/GBP)' };
+    } catch {}
+    try {
+      const [usdtGbp, usdtEur] = await Promise.all([
+        fetchCoinbaseCandles('USDT-GBP', interval, beforeSec),
+        fetchCoinbaseCandles('USDT-EUR', interval, beforeSec),
+      ]);
+      const cross = combineLegCandles(usdtGbp, usdtEur, 'div');
+      if (cross.length > 0) return { candles: cross, source: 'Forex Live History (Coinbase EUR/GBP)' };
+    } catch {}
+    if (!beforeSec) {
+      const kr = await fetchKrakenCandles('EURGBP', interval);
+      if (kr.length > 0) return { candles: kr, source: 'Forex Live OHLCV (Kraken)' };
+    }
+    return null;
+  }
+
+  // 4. USDJPY: Binance BTCJPY / BTCUSDT (1000/page, continuous multi-year!) + Kraken fallback
+  if (pair === 'USDJPY') {
+    try {
+      const [btcJpy, btcUsdt] = await Promise.all([
+        fetchBinanceVisionCandles('BTCJPY', interval, beforeSec, 1000),
+        fetchBinanceVisionCandles('BTCUSDT', interval, beforeSec, 1000),
+      ]);
+      const jpy = combineLegCandles(btcJpy, btcUsdt, 'div');
+      if (jpy.length > 0) return { candles: jpy, source: 'Forex Live History (USD/JPY)' };
+    } catch {}
+    if (!beforeSec) {
+      const kr = await fetchKrakenCandles('USDJPY', interval);
+      if (kr.length > 0) return { candles: kr, source: 'Forex Live OHLCV (Kraken)' };
+    } else {
+      const tr = await fetchKrakenTradesHistory('USDJPY', interval, beforeSec);
+      if (tr.length > 0) return { candles: tr, source: 'Forex Live History (Kraken)' };
+    }
+    return null;
+  }
+
+  // 5. AUDUSD: OKX 1 / USDT-AUD (RF-native + multi-year!) + Kraken
+  if (pair === 'AUDUSD') {
+    try {
+      const okx = await fetchOkxCandles('USDT-AUD', interval, beforeSec, 2);
+      if (okx.length > 0) return { candles: invertCandles(okx), source: 'Forex Live History (OKX AUD/USD)' };
+    } catch {}
+    if (!beforeSec) {
+      const kr = await fetchKrakenCandles('AUDUSD', interval);
+      if (kr.length > 0) return { candles: kr, source: 'Forex Live OHLCV (Kraken)' };
+    } else {
+      const tr = await fetchKrakenTradesHistory('AUDUSD', interval, beforeSec);
+      if (tr.length > 0) return { candles: tr, source: 'Forex Live History (Kraken)' };
+    }
+    return null;
+  }
+
+  // 6. Direct EM & Regional Forex on Binance Vision / OKX (1000 bars/page!)
+  const BIN_DIRECT_FX: Record<string, string> = {
+    USDTRY: 'USDTTRY',
+    USDBRL: 'USDTBRL',
+    USDMXN: 'USDTMXN',
+    USDZAR: 'USDTZAR',
+    USDARS: 'USDTARS',
+    USDCOP: 'USDTCOP',
+  };
+  if (BIN_DIRECT_FX[pair]) {
+    try {
+      const b = await fetchBinanceVisionCandles(BIN_DIRECT_FX[pair], interval, beforeSec, 1000);
+      if (b.length > 0) return { candles: b, source: `Forex Live History (${pair})` };
+    } catch {}
+  }
+  const OKX_DIRECT_FX: Record<string, string> = {
+    USDTRY: 'USDT-TRY',
+    USDBRL: 'USDT-BRL',
+    USDSGD: 'USDT-SGD',
+    USDAED: 'USDT-AED',
+  };
+  if (OKX_DIRECT_FX[pair]) {
+    try {
+      const o = await fetchOkxCandles(OKX_DIRECT_FX[pair], interval, beforeSec, 2);
+      if (o.length > 0) return { candles: o, source: `Forex Live History (OKX ${pair})` };
+    } catch {}
+  }
+
+  // 7. USDCHF / USDCAD: Daily+ via Frankfurter (back to 1999!), Intraday via Kraken OHLC + Trades History!
+  if (pair === 'USDCHF' || pair === 'USDCAD') {
+    if (interval === 'D' || interval === 'W' || interval === 'M') {
+      try {
+        const ff = await fetchFrankfurterFxCandles('USD', pair.slice(3), interval, beforeSec);
+        if (ff.length > 0) return { candles: ff, source: 'ECB Forex Live History' };
+      } catch {}
+    }
+    if (!beforeSec) {
+      const kr = await fetchKrakenCandles(pair, interval);
+      if (kr.length > 0) return { candles: kr, source: 'Forex Live OHLCV (Kraken)' };
+    } else {
+      const tr = await fetchKrakenTradesHistory(pair, interval, beforeSec);
+      if (tr.length > 0) return { candles: tr, source: 'Forex Live History (Kraken Trades)' };
+    }
+    return null;
+  }
+
+  // 8. Paginatable G10 Crosses built from multi-year legs!
+  const PAGINATED_CROSSES: Record<string, { leg1: string; leg2: string; op: 'mul' | 'div' }> = {
+    EURJPY: { leg1: 'EURUSD', leg2: 'USDJPY', op: 'mul' },
+    GBPJPY: { leg1: 'GBPUSD', leg2: 'USDJPY', op: 'mul' },
+    AUDJPY: { leg1: 'AUDUSD', leg2: 'USDJPY', op: 'mul' },
+    EURAUD: { leg1: 'EURUSD', leg2: 'AUDUSD', op: 'div' },
+    GBPAUD: { leg1: 'GBPUSD', leg2: 'AUDUSD', op: 'div' },
+    EURCHF: { leg1: 'EURUSD', leg2: 'USDCHF', op: 'mul' },
+    EURCAD: { leg1: 'EURUSD', leg2: 'USDCAD', op: 'mul' },
+    GBPCHF: { leg1: 'GBPUSD', leg2: 'USDCHF', op: 'mul' },
+    GBPCAD: { leg1: 'GBPUSD', leg2: 'USDCAD', op: 'mul' },
+    CADJPY: { leg1: 'USDJPY', leg2: 'USDCAD', op: 'div' },
+    CHFJPY: { leg1: 'USDJPY', leg2: 'USDCHF', op: 'div' },
+    AUDCAD: { leg1: 'AUDUSD', leg2: 'USDCAD', op: 'mul' },
+    AUDCHF: { leg1: 'AUDUSD', leg2: 'USDCHF', op: 'mul' },
+    CADCHF: { leg1: 'USDCHF', leg2: 'USDCAD', op: 'div' },
+  };
+  const crossDef = PAGINATED_CROSSES[pair];
+  if (crossDef) {
+    if (interval === 'D' || interval === 'W' || interval === 'M') {
+      try {
+        const ff = await fetchFrankfurterFxCandles(pair.slice(0, 3), pair.slice(3), interval, beforeSec);
+        if (ff.length > 0) return { candles: ff, source: 'ECB Forex Live History' };
+      } catch {}
+    }
+    const [r1, r2] = await Promise.all([
+      fetchPaginatedFxLeg(crossDef.leg1, interval, beforeSec),
+      fetchPaginatedFxLeg(crossDef.leg2, interval, beforeSec),
+    ]);
+    if (r1?.candles.length && r2?.candles.length) {
+      const combined = combineLegCandles(r1.candles, r2.candles, crossDef.op);
+      if (combined.length > 0) {
+        return { candles: combined, source: `Forex Cross Live History (${pair})` };
+      }
+    }
+  }
+
+  return null;
+}
+
+// ==================== LIVE MOEX ISS OHLCV (RUSSIA-NATIVE, MULTI-YEAR FROM/TILL PAGINATION!) ====================
 async function fetchMoexIssCandles(
   engine: 'stock' | 'currency',
   market: string,
   sec: string,
-  interval: string
+  interval: string,
+  beforeSec?: number
 ): Promise<OHLCVCandle[]> {
   const moexIvMap: Record<string, number> = {
     '1': 1,
@@ -273,8 +686,28 @@ async function fetchMoexIssCandles(
     M: 31,
   };
   const mIv = moexIvMap[interval] || 24;
-  const url = `https://iss.moex.com/iss/engines/${engine}/markets/${market}/securities/${encodeURIComponent(sec)}/candles.json?interval=${mIv}&iss.reverse=true&iss.meta=off`;
-  const resp = await fetchWithTimeout(url, 7000);
+  const windowDaysMap: Record<string, number> = {
+    '1': 5,
+    '5': 21,
+    '15': 21,
+    '30': 21,
+    '60': 75,
+    '240': 120,
+    D: 730,
+    W: 2190,
+    M: 3650,
+  };
+  const winDays = windowDaysMap[interval] || 60;
+  const endMs = beforeSec ? beforeSec * 1000 : Date.now();
+  const startMs = endMs - winDays * 86400_000;
+  const fromStr = new Date(startMs).toISOString().slice(0, 10);
+  const tillStr = new Date(endMs).toISOString().slice(0, 10);
+
+  const rangeParams = beforeSec
+    ? `&from=${fromStr}&till=${tillStr}&iss.reverse=true`
+    : `&from=${fromStr}&iss.reverse=true`;
+  const url = `https://iss.moex.com/iss/engines/${engine}/markets/${market}/securities/${encodeURIComponent(sec)}/candles.json?interval=${mIv}${rangeParams}&iss.meta=off`;
+  const resp = await fetchWithTimeout(url, 8000);
   if (!resp.ok) return [];
   const data = await resp.json();
   const cols: string[] = data?.candles?.columns || [];
@@ -291,27 +724,14 @@ async function fetchMoexIssCandles(
     }))
     .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
     .reverse();
-  const dedup: OHLCVCandle[] = [];
-  for (const c of parsed) {
-    if (!dedup.length || c.time > dedup[dedup.length - 1].time) dedup.push(c);
-  }
+
+  const dedup = filterBefore(parsed, beforeSec);
   return interval === '240' ? aggregateCandles(dedup, 4) : dedup;
 }
 
 // Last-resort anchored fallback ONLY for CORS-restricted US stocks/indices when no Node backend is running
 function buildAnchoredCandles(symbol: string, interval: string, anchorPrice: number): OHLCVCandle[] {
-  const secMap: Record<string, number> = {
-    '1': 60,
-    '5': 300,
-    '15': 900,
-    '30': 1800,
-    '60': 3600,
-    '240': 14400,
-    D: 86400,
-    W: 604800,
-    M: 2592000,
-  };
-  const step = secMap[interval] || 3600;
+  const step = intervalToSeconds(interval);
   const count = 400;
   let seed = 0;
   for (let i = 0; i < symbol.length; i++) seed = (seed * 31 + symbol.charCodeAt(i)) >>> 0;
@@ -358,23 +778,33 @@ function getCryptoBaseQuote(rawTicker: string): { base: string; quote: string } 
   return null;
 }
 
-// ==================== 1. SMART CANDLES FETCH (MULTI-PROVIDER RF & GLOBAL) ====================
+// ==================== 1. SMART CANDLES FETCH WITH INFINITE REAL HISTORY PAGINATION ====================
 export async function fetchCandlesSmart(
   fullSymbol: string,
   interval: string,
-  fallbackPrice = 100
-): Promise<{ candles: OHLCVCandle[]; source: string }> {
+  fallbackPrice = 100,
+  beforeSec?: number
+): Promise<{ candles: OHLCVCandle[]; source: string; hasMore: boolean }> {
   // 1. Try Express backend first when not on static GitHub Pages
   if (!isStaticHosting()) {
     try {
+      const beforeQs = beforeSec ? `&before=${Math.floor(beforeSec)}` : '';
       const resp = await fetchWithTimeout(
-        `/api/candles?symbol=${encodeURIComponent(fullSymbol)}&interval=${encodeURIComponent(interval)}`,
-        9000
+        `/api/candles?symbol=${encodeURIComponent(fullSymbol)}&interval=${encodeURIComponent(interval)}${beforeQs}`,
+        10_000
       );
       if (resp.ok && resp.headers.get('content-type')?.includes('application/json')) {
         const data = await resp.json();
-        if (Array.isArray(data.candles) && data.candles.length > 0) {
-          return { candles: data.candles, source: data.source || 'Live OHLCV' };
+        const rows = filterBefore(Array.isArray(data.candles) ? data.candles : [], beforeSec);
+        if (rows.length > 0) {
+          return {
+            candles: rows,
+            source: data.source || 'Live OHLCV',
+            hasMore: data.hasMore !== false && rows.length >= 10,
+          };
+        }
+        if (beforeSec) {
+          return { candles: [], source: data.source || '', hasMore: false };
         }
       }
     } catch {}
@@ -384,7 +814,7 @@ export async function fetchCandlesSmart(
   const ex = exRaw.toUpperCase();
   const ticker = tickRaw.toUpperCase().replace(/[/\-]/g, '');
 
-  // 2. Spot Gold (XAUUSD / GOLD / GC1!) — OKX XAUT -> Kraken PAXG -> Binance PAXG
+  // 2. Spot Gold (XAUUSD / GOLD / GC1!) — Binance PAXG (1000/page) -> OKX XAUT (RF!) -> Coinbase PAXG -> Kraken
   if (
     ticker === 'GOLD' ||
     ticker === 'XAUUSD' ||
@@ -393,52 +823,60 @@ export async function fetchCandlesSmart(
     fullSymbol === 'OANDA:XAUUSD'
   ) {
     try {
-      const okxGold = await fetchOkxCandles('XAUT-USDT', interval);
-      if (okxGold.length > 0) return { candles: okxGold, source: 'Gold Spot Live OHLCV (OKX)' };
+      const binGold = await fetchBinanceVisionCandles('PAXGUSDT', interval, beforeSec, 1000);
+      if (binGold.length > 0) {
+        return { candles: binGold, source: 'Gold Spot Live History (Binance PAXG)', hasMore: binGold.length >= 20 };
+      }
     } catch {}
     try {
-      const krGold = await fetchKrakenCandles('PAXGUSD', interval);
-      if (krGold.length > 0) return { candles: krGold, source: 'Gold Spot Live OHLCV (Kraken)' };
+      const okxGold = await fetchOkxCandles('XAUT-USDT', interval, beforeSec, 2);
+      if (okxGold.length > 0) {
+        return { candles: okxGold, source: 'Gold Spot Live History (OKX XAUT)', hasMore: okxGold.length >= 20 };
+      }
     } catch {}
     try {
-      const binGold = await fetchBinanceVisionCandles('PAXGUSDT', interval);
-      if (binGold.length > 0) return { candles: binGold, source: 'Gold Spot Live OHLCV (Binance)' };
+      const cbGold = await fetchCoinbaseCandles('PAXG-USD', interval, beforeSec);
+      if (cbGold.length > 0) {
+        return { candles: cbGold, source: 'Gold Spot Live History (Coinbase)', hasMore: cbGold.length >= 20 };
+      }
     } catch {}
+    if (!beforeSec) {
+      try {
+        const krGold = await fetchKrakenCandles('PAXGUSD', interval);
+        if (krGold.length > 0) return { candles: krGold, source: 'Gold Spot Live OHLCV (Kraken)', hasMore: true };
+      } catch {}
+    }
   }
 
-  // 3. MOEX Russian Stocks, Indices & CNYRUB (100% Russia-native, zero VPN!)
+  // 3. MOEX Russian Stocks, Indices & CNYRUB (100% Russia-native, multi-year from/till pagination!)
   if (ex === 'RUS' || ex === 'MOEX') {
     try {
       const isIndex = ticker === 'IRUS' || ticker === 'IMOEX' || ticker === 'RTSI' || ticker === 'RGBI';
       const sec = ticker === 'IRUS' ? 'IMOEX' : ticker;
-      const candles = await fetchMoexIssCandles('stock', isIndex ? 'index' : 'shares', sec, interval);
-      if (candles.length > 0) return { candles, source: 'МосБиржа (MOEX ISS) Live OHLCV' };
+      const candles = await fetchMoexIssCandles('stock', isIndex ? 'index' : 'shares', sec, interval, beforeSec);
+      if (candles.length > 0) {
+        return { candles, source: 'МосБиржа (MOEX ISS) Live History', hasMore: candles.length >= 10 };
+      }
+      if (beforeSec) return { candles: [], source: 'МосБиржа (MOEX ISS) Live History', hasMore: false };
     } catch {}
   }
   if (ticker === 'CNYRUB') {
     try {
-      const candles = await fetchMoexIssCandles('currency', 'selt', 'CNYRUB_TOM', interval);
-      if (candles.length > 0) return { candles, source: 'MOEX FX Live OHLCV' };
+      const candles = await fetchMoexIssCandles('currency', 'selt', 'CNYRUB_TOM', interval, beforeSec);
+      if (candles.length > 0) {
+        return { candles, source: 'MOEX FX Live History', hasMore: candles.length >= 10 };
+      }
+      if (beforeSec) return { candles: [], source: 'MOEX FX Live History', hasMore: false };
     } catch {}
   }
 
-  // 4. Direct Forex Majors/Minors (Kraken Live 1m..1W OHLCV — USDJPY, EURUSD, GBPUSD, USDCHF, AUDUSD, USDCAD, EURGBP, EURJPY!)
-  if (KRAKEN_DIRECT_FX[ticker]) {
-    try {
-      const candles = await fetchKrakenCandles(KRAKEN_DIRECT_FX[ticker], interval);
-      if (candles.length > 0) return { candles, source: 'Forex Live OHLCV (Kraken)' };
-    } catch {}
+  // 4. Multi-Year Paginatable Forex Majors, Minors, Crosses & EM Pairs (1000 bars/page!)
+  const fxHit = await fetchPaginatedFxLeg(ticker, interval, beforeSec);
+  if (fxHit && fxHit.candles.length > 0) {
+    return { candles: fxHit.candles, source: fxHit.source, hasMore: fxHit.candles.length >= 10 };
   }
 
-  // 5. Exact 2-Leg Live Forex Cross Synthesis (GBPJPY, AUDJPY, CADJPY, CHFJPY, EURAUD, EURCAD, EURCHF, GBPCHF, GBPAUD, GBPCAD, AUDCAD...)
-  if (KRAKEN_FX_CROSSES[ticker]) {
-    try {
-      const candles = await fetchKrakenCrossCandles(ticker, interval);
-      if (candles.length > 0) return { candles, source: 'Forex Cross Live OHLCV' };
-    } catch {}
-  }
-
-  // 6. Crypto Multi-Exchange Failover (Binance Vision -> OKX -> Kraken -> Coinbase)
+  // 5. Crypto Multi-Exchange Infinite History Failover (Binance Vision -> OKX -> Bitget -> Coinbase -> Kraken)
   const isCrypto =
     ['BINANCE', 'OKX', 'BYBIT', 'COINBASE', 'KRAKEN', 'GATEIO', 'KUCOIN', 'MEXC', 'BITGET', 'CRYPTO'].includes(ex) ||
     ticker.endsWith('USDT') ||
@@ -448,36 +886,54 @@ export async function fetchCandlesSmart(
     const cleanBin = ticker.replace(/\.P$/i, '');
     const bq = getCryptoBaseQuote(cleanBin);
 
-    // 6a. Binance Vision
+    // 5a. Binance Vision (1000 bars/page back to 2017!)
     try {
-      const binCandles = await fetchBinanceVisionCandles(cleanBin, interval);
-      if (binCandles.length > 0) return { candles: binCandles, source: 'Binance Live OHLCV' };
+      const binCandles = await fetchBinanceVisionCandles(cleanBin, interval, beforeSec, 1000);
+      if (binCandles.length > 0) {
+        return { candles: binCandles, source: 'Binance Live History', hasMore: binCandles.length >= 20 };
+      }
     } catch {}
 
-    // 6b. OKX (seamless failover in RF without VPN!)
     if (bq) {
+      // 5b. OKX history-candles (RF without VPN, 600 bars/scroll!)
       try {
         const okxInst = `${bq.base}-${bq.quote === 'USD' ? 'USDT' : bq.quote}`;
-        const okxCandles = await fetchOkxCandles(okxInst, interval);
-        if (okxCandles.length > 0) return { candles: okxCandles, source: 'OKX Live OHLCV' };
+        const okxCandles = await fetchOkxCandles(okxInst, interval, beforeSec, 2);
+        if (okxCandles.length > 0) {
+          return { candles: okxCandles, source: 'OKX Live History', hasMore: okxCandles.length >= 20 };
+        }
       } catch {}
 
-      // 6c. Kraken
+      // 5c. Bitget history-candles (CORS *)
       try {
-        const krPair = `${bq.base === 'BTC' ? 'XBT' : bq.base}${bq.quote === 'USDT' ? 'USD' : bq.quote}`;
-        const krCandles = await fetchKrakenCandles(krPair, interval);
-        if (krCandles.length > 0) return { candles: krCandles, source: 'Kraken Live OHLCV' };
+        const bgSym = `${bq.base}${bq.quote === 'USD' ? 'USDT' : bq.quote}`;
+        const bgCandles = await fetchBitgetCandles(bgSym, interval, beforeSec);
+        if (bgCandles.length > 0) {
+          return { candles: bgCandles, source: 'Bitget Live History', hasMore: bgCandles.length >= 20 };
+        }
       } catch {}
 
-      // 6d. Coinbase
+      // 5d. Coinbase (start/end pagination)
       try {
-        const cbCandles = await fetchCoinbaseCandles(`${bq.base}-USD`, interval);
-        if (cbCandles.length > 0) return { candles: cbCandles, source: 'Coinbase Live OHLCV' };
+        const cbCandles = await fetchCoinbaseCandles(`${bq.base}-USD`, interval, beforeSec);
+        if (cbCandles.length > 0) {
+          return { candles: cbCandles, source: 'Coinbase Live History', hasMore: cbCandles.length >= 20 };
+        }
       } catch {}
+
+      // 5e. Kraken (initial fallback)
+      if (!beforeSec) {
+        try {
+          const krPair = `${bq.base === 'BTC' ? 'XBT' : bq.base}${bq.quote === 'USDT' ? 'USD' : bq.quote}`;
+          const krCandles = await fetchKrakenCandles(krPair, interval);
+          if (krCandles.length > 0) return { candles: krCandles, source: 'Kraken Live OHLCV', hasMore: true };
+        } catch {}
+      }
     }
+    if (beforeSec) return { candles: [], source: 'Crypto History', hasMore: false };
   }
 
-  // 7. Any Other 6-letter World Forex Pair (NZDUSD, USDTRY, USDCNY, USDPLN, USDMXN, USDZAR, USDRUB, EURRUB, USDKZT...)
+  // 6. Any Other 6-letter World Forex Pair (NZDUSD, USDCNY, USDPLN, USDRUB, EURRUB, USDKZT...)
   const isFxShape =
     (ex === 'FX' || ex === 'FX_IDC' || ex === 'OANDA' || ex === 'FOREXCOM' || ex === '') &&
     /^[A-Z]{6}$/.test(ticker);
@@ -486,10 +942,14 @@ export async function fetchCandlesSmart(
     const base = ticker.slice(0, 3);
     const quote = ticker.slice(3, 6);
     try {
-      const ffCandles = await fetchFrankfurterFxCandles(base, quote);
-      if (ffCandles.length > 0) return { candles: ffCandles, source: 'ECB Forex Live OHLCV' };
+      const ffCandles = await fetchFrankfurterFxCandles(base, quote, interval, beforeSec);
+      if (ffCandles.length > 0) {
+        return { candles: ffCandles, source: 'ECB Forex Live History', hasMore: ffCandles.length >= 10 };
+      }
     } catch {}
-    // Live spot anchor from Open ER API (covers RUB, KZT, AED, TRY, CNY, 160+ world currencies!)
+    if (beforeSec) return { candles: [], source: 'Forex History', hasMore: false };
+
+    // Live spot anchor from Open ER API (RUB, KZT, AED, TRY, CNY, 160+ currencies)
     try {
       const erResp = await fetchWithTimeout(`https://open.er-api.com/v6/latest/${encodeURIComponent(base)}`, 5000);
       if (erResp.ok) {
@@ -499,18 +959,25 @@ export async function fetchCandlesSmart(
           return {
             candles: buildAnchoredCandles(fullSymbol, interval, spot),
             source: `Spot FX Anchor (${spot.toFixed(spot > 10 ? 2 : 4)})`,
+            hasMore: false,
           };
         }
       }
     } catch {}
   }
 
-  // 8. Fallback for CORS-blocked US Stocks/Indices/Futures when static-only (switch to "Виджет TV" for 1:1 TradingView ticks!)
+  // Never synthesize fake older history on scroll-back!
+  if (beforeSec) {
+    return { candles: [], source: '', hasMore: false };
+  }
+
+  // 7. Initial fallback for CORS-blocked US Stocks/Indices/Futures when static-only
   const meta = SYMBOL_LOOKUP[fullSymbol];
   const anchor = meta?.fallbackPrice || fallbackPrice || 100;
   return {
     candles: buildAnchoredCandles(fullSymbol, interval, anchor),
-    source: 'Preview OHLCV (для 1:1 акций США включите «Виджет TV»)',
+    source: 'Preview OHLCV (для полной истории акций США включите «Виджет TV»)',
+    hasMore: false,
   };
 }
 
@@ -521,7 +988,11 @@ export async function fetchQuotesSmart(symbols: string[]): Promise<Record<string
   // Try Express backend first when available (live 1:1 TradingView Scanner!)
   if (!isStaticHosting()) {
     try {
-      const resp = await fetchWithTimeout(`/api/quotes?symbols=${encodeURIComponent(symbols.join(','))}`, 7000);
+      const resp = await fetchWithTimeout('/api/quotes', 7000, undefined, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbols: symbols.slice(0, 80) }),
+      });
       if (resp.ok && resp.headers.get('content-type')?.includes('application/json')) {
         const data = await resp.json();
         if (data?.quotes && Object.keys(data.quotes).length > 0) {

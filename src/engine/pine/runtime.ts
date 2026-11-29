@@ -1615,11 +1615,11 @@ export function executePineScript(
   }
 
   // ==================== MAIN BAR-BY-BAR LOOP ====================
-  const deadlineMs = performance.now() + 1500;
+  const deadlineMs = performance.now() + 3500;
   try {
     for (let i = 0; i < N; i++) {
-      if ((i & 31) === 0 && performance.now() > deadlineMs) {
-        throw new Error('Превышен лимит времени выполнения Pine-скрипта (1.5 сек)');
+      if ((i & 63) === 0 && performance.now() > deadlineMs) {
+        throw new Error('Превышен лимит времени выполнения Pine-скрипта (3.5 сек)');
       }
       currentBar = i;
 

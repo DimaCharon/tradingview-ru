@@ -52,7 +52,10 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
     visibleCandles,
     candlesSource,
     candlesLoading,
+    candlesLoadingMore,
+    candlesHasMore,
     reloadCandles,
+    loadMoreCandles,
     barReplayIndex,
     setBarReplayIndex,
     pineLayers,
@@ -65,6 +68,26 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const savedRangeRef = useRef<{ from: number; to: number } | null>(null);
+  const prevSeriesMetaRef = useRef<{ key: string; firstTime: number; count: number }>({
+    key: '',
+    firstTime: 0,
+    count: 0,
+  });
+  const historyCtrlRef = useRef({
+    hasMore: candlesHasMore,
+    loadingMore: candlesLoadingMore,
+    loading: candlesLoading,
+    isReplay: barReplayIndex !== null,
+    loadMore: loadMoreCandles,
+  });
+  historyCtrlRef.current = {
+    hasMore: candlesHasMore,
+    loadingMore: candlesLoadingMore,
+    loading: candlesLoading,
+    isReplay: barReplayIndex !== null,
+    loadMore: loadMoreCandles,
+  };
   const [hoveredCandle, setHoveredCandle] = useState<{
     open: number;
     high: number;
@@ -452,14 +475,67 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
       }
     });
 
-    // Fit recent ~160 bars nicely
-    if (visibleCandles.length > 140) {
-      chart.timeScale().setVisibleLogicalRange({
-        from: visibleCandles.length - 140,
-        to: visibleCandles.length + 6,
-      });
+    // Preserve viewport across infinite-scroll history prepends & indicator toggles (1:1 TradingView behavior!)
+    const seriesKey = `${activePane.symbol}|${activePane.interval}`;
+    const prevMeta = prevSeriesMetaRef.current;
+    const newFirstTime = visibleCandles[0]?.time ?? 0;
+    let appliedRange: { from: number; to: number } | null = null;
+
+    if (prevMeta.key === seriesKey && savedRangeRef.current) {
+      if (prevMeta.firstTime > 0 && newFirstTime < prevMeta.firstTime) {
+        const foundIdx = visibleCandles.findIndex((c) => c.time === prevMeta.firstTime);
+        const shift = foundIdx >= 0 ? foundIdx : Math.max(0, visibleCandles.length - prevMeta.count);
+        appliedRange = {
+          from: savedRangeRef.current.from + shift,
+          to: savedRangeRef.current.to + shift,
+        };
+      } else {
+        appliedRange = { ...savedRangeRef.current };
+      }
+      savedRangeRef.current = appliedRange;
+      chart.timeScale().setVisibleLogicalRange(appliedRange);
+    } else if (visibleCandles.length > 150) {
+      appliedRange = {
+        from: visibleCandles.length - 150,
+        to: visibleCandles.length + 8,
+      };
+      savedRangeRef.current = appliedRange;
+      chart.timeScale().setVisibleLogicalRange(appliedRange);
     } else {
+      savedRangeRef.current = null;
       chart.timeScale().fitContent();
+    }
+
+    prevSeriesMetaRef.current = {
+      key: seriesKey,
+      firstTime: newFirstTime,
+      count: visibleCandles.length,
+    };
+
+    // Infinite historical scroll-back listener: auto-load older real bars when scrolling/zooming left!
+    let disposed = false;
+    let loadThrottleTimer: number | null = null;
+    const maybeLoadOlderHistory = (range: { from: number; to: number } | null) => {
+      if (disposed || !range) return;
+      savedRangeRef.current = { from: range.from, to: range.to };
+      const ctrl = historyCtrlRef.current;
+      if (range.from < 60 && ctrl.hasMore && !ctrl.loadingMore && !ctrl.loading && !ctrl.isReplay) {
+        if (loadThrottleTimer) window.clearTimeout(loadThrottleTimer);
+        loadThrottleTimer = window.setTimeout(() => {
+          if (disposed) return;
+          const latestCtrl = historyCtrlRef.current;
+          if (latestCtrl.hasMore && !latestCtrl.loadingMore && !latestCtrl.loading && !latestCtrl.isReplay) {
+            latestCtrl.loadMore();
+          }
+        }, 120);
+      }
+    };
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange(maybeLoadOlderHistory);
+
+    // If user zoomed out so far that left edge is still visible right after prepend, keep pulling seamlessly
+    if (appliedRange && appliedRange.from < 50) {
+      maybeLoadOlderHistory(appliedRange);
     }
 
     // Resize observer
@@ -473,11 +549,23 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
     ro.observe(el);
 
     return () => {
+      disposed = true;
+      if (loadThrottleTimer) window.clearTimeout(loadThrottleTimer);
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
     };
-  }, [theme, visibleCandles, activePane.style, pineLayers, pineResults, userLevels, placingHLine]);
+  }, [
+    theme,
+    visibleCandles,
+    activePane.symbol,
+    activePane.interval,
+    activePane.style,
+    pineLayers,
+    pineResults,
+    userLevels,
+    placingHLine,
+  ]);
 
   const exchange = activePane.symbol.includes(':') ? activePane.symbol.split(':')[0] : '';
   const ticker = getShortTicker(activePane.symbol);
@@ -510,6 +598,30 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
             <span className="hidden md:inline-flex text-[10px] px-1.5 py-0.5 rounded bg-[#089981]/10 text-[#089981] font-semibold">
               ● {candlesSource}
             </span>
+          )}
+          {visibleCandles.length > 0 && (
+            <span
+              className="hidden sm:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-[#f0f3fa] dark:bg-[#2a2e39] text-[#787b86] font-medium tabular-nums"
+              title="Листайте график влево — реальная история подгружается автоматически"
+            >
+              {visibleCandles.length.toLocaleString('ru-RU')} бар. · с{' '}
+              {new Date(visibleCandles[0].time * 1000).toLocaleDateString('ru-RU', {
+                day: '2-digit',
+                month: 'short',
+                year: '2-digit',
+              })}
+            </span>
+          )}
+          {candlesHasMore && !candlesLoading && barReplayIndex === null && (
+            <button
+              onClick={() => loadMoreCandles()}
+              disabled={candlesLoadingMore}
+              className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-[#2962ff]/12 hover:bg-[#2962ff]/20 text-[#2962ff] font-semibold disabled:opacity-60 transition-colors"
+              title="Подгрузить более раннюю реальную историю графика"
+            >
+              <RefreshCw className={`w-2.5 h-2.5 ${candlesLoadingMore ? 'animate-spin' : ''}`} />
+              {candlesLoadingMore ? 'История...' : '« Ещё'}
+            </button>
           )}
           {displayCandle && (
             <div className="flex items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] tabular-nums">
@@ -692,6 +804,14 @@ export const PineChartCanvas: React.FC<PineChartCanvasProps> = ({
           <RefreshCw className={`w-3.5 h-3.5 ${candlesLoading ? 'animate-spin text-[#2962ff]' : ''}`} />
         </button>
       </div>
+
+      {/* Left-Edge Infinite History Loading Pill (like real TradingView!) */}
+      {candlesLoadingMore && (
+        <div className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#131722]/90 dark:bg-[#1e222d]/95 text-white border border-[#2962ff]/50 shadow-lg text-[11px] font-medium backdrop-blur-sm">
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#2962ff]" />
+          Подгружаем историю…
+        </div>
+      )}
 
       {/* Loading State Overlay */}
       {candlesLoading && visibleCandles.length === 0 && (

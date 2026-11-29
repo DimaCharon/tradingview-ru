@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   QuoteData,
   WatchlistGroup,
@@ -35,6 +35,7 @@ import {
   fetchCandlesSmart,
   fetchQuotesSmart,
   isStaticHosting,
+  mergeCandlesHistory,
 } from '../utils/clientData';
 import {
   buildOpenApiSpec,
@@ -108,7 +109,10 @@ interface AppContextValue {
   visibleCandles: OHLCVCandle[];
   candlesSource: string;
   candlesLoading: boolean;
+  candlesLoadingMore: boolean;
+  candlesHasMore: boolean;
   reloadCandles: () => Promise<void>;
+  loadMoreCandles: () => Promise<number>;
   barReplayIndex: number | null;
   setBarReplayIndex: React.Dispatch<React.SetStateAction<number | null>>;
   pineLayers: PineScriptLayer[];
@@ -1357,7 +1361,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [candles, setCandles] = useState<OHLCVCandle[]>([]);
   const [candlesSource, setCandlesSource] = useState<string>('');
   const [candlesLoading, setCandlesLoading] = useState<boolean>(false);
+  const [candlesLoadingMore, setCandlesLoadingMore] = useState<boolean>(false);
+  const [candlesHasMore, setCandlesHasMore] = useState<boolean>(true);
   const [barReplayIndex, setBarReplayIndex] = useState<number | null>(null);
+
+  const candlesRef = useRef<OHLCVCandle[]>([]);
+  candlesRef.current = candles;
+  const activeSeriesKeyRef = useRef<string>('');
+  const loadingMoreRef = useRef<boolean>(false);
 
   useEffect(() => {
     try {
@@ -1374,19 +1385,83 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const reloadCandles = useCallback(async () => {
     const sym = activePane.symbol;
     const iv = activePane.interval;
+    const reqKey = `${sym}|${iv}|${Date.now()}`;
+    activeSeriesKeyRef.current = reqKey;
+    loadingMoreRef.current = false;
     setCandlesLoading(true);
+    setCandlesLoadingMore(false);
+    setCandlesHasMore(true);
     try {
       const fallbackP = quotes[sym]?.close || SYMBOL_LOOKUP[sym]?.fallbackPrice || 100;
       const data = await fetchCandlesSmart(sym, iv, fallbackP);
-      setCandles(Array.isArray(data.candles) ? data.candles : []);
+      if (activeSeriesKeyRef.current !== reqKey) return;
+      const initialBars = Array.isArray(data.candles) ? mergeCandlesHistory(data.candles, []) : [];
+      setCandles(initialBars);
       setCandlesSource(data.source || '');
+      setCandlesHasMore(Boolean(data.hasMore) && initialBars.length > 0);
       setBarReplayIndex(null);
     } catch {
       // keep existing candles on transient error
     } finally {
-      setCandlesLoading(false);
+      if (activeSeriesKeyRef.current === reqKey) {
+        setCandlesLoading(false);
+      }
     }
   }, [activePane.symbol, activePane.interval]);
+
+  const loadMoreCandles = useCallback(async (): Promise<number> => {
+    if (loadingMoreRef.current || !candlesHasMore) return 0;
+    const current = candlesRef.current;
+    if (!current.length || current.length >= 25_000) {
+      if (current.length >= 25_000) setCandlesHasMore(false);
+      return 0;
+    }
+
+    const sym = activePane.symbol;
+    const iv = activePane.interval;
+    const capturedKey = activeSeriesKeyRef.current;
+    const oldestTime = current[0].time;
+
+    loadingMoreRef.current = true;
+    setCandlesLoadingMore(true);
+    try {
+      const fallbackP = quotes[sym]?.close || SYMBOL_LOOKUP[sym]?.fallbackPrice || 100;
+      const data = await fetchCandlesSmart(sym, iv, fallbackP, oldestTime);
+      if (activeSeriesKeyRef.current !== capturedKey) return 0;
+
+      const older = Array.isArray(data.candles)
+        ? data.candles.filter((c) => c.time < oldestTime)
+        : [];
+
+      if (!older.length) {
+        setCandlesHasMore(false);
+        return 0;
+      }
+
+      const prevFirst = candlesRef.current[0]?.time ?? oldestTime;
+      const trulyOlder = older.filter((c) => c.time < prevFirst);
+      const addedCount = trulyOlder.length;
+
+      if (addedCount === 0) {
+        setCandlesHasMore(false);
+        return 0;
+      }
+
+      setCandles((prev) => mergeCandlesHistory(trulyOlder, prev));
+      if (data.source) setCandlesSource(data.source);
+      if (!data.hasMore) {
+        setCandlesHasMore(false);
+      }
+      return addedCount;
+    } catch {
+      return 0;
+    } finally {
+      loadingMoreRef.current = false;
+      if (activeSeriesKeyRef.current === capturedKey) {
+        setCandlesLoadingMore(false);
+      }
+    }
+  }, [activePane.symbol, activePane.interval, candlesHasMore]);
 
   useEffect(() => {
     if (urlState.pathname === '/chart' || chartEngineMode === 'pine') {
@@ -1799,7 +1874,10 @@ plot(ma, "Моя EMA", color=#2962ff, linewidth=2)`;
         visibleCandles,
         candlesSource,
         candlesLoading,
+        candlesLoadingMore,
+        candlesHasMore,
         reloadCandles,
+        loadMoreCandles,
         barReplayIndex,
         setBarReplayIndex,
         pineLayers,

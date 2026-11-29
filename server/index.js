@@ -427,7 +427,7 @@ const YAHOO_SYMBOL_MAP = {
   'FX:USDCAD': 'CAD=X',
 };
 
-async function fetchBinanceCandles(ticker, interval, limit = 600) {
+async function fetchBinanceCandles(ticker, interval, limit = 1000, beforeSec = null) {
   const ivMap = {
     '1': '1m',
     '5': '5m',
@@ -441,11 +441,12 @@ async function fetchBinanceCandles(ticker, interval, limit = 600) {
   };
   const clean = ticker.replace(/\.P$/i, '').toUpperCase();
   const binIv = ivMap[interval] || '1h';
-  const url = `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(clean)}&interval=${binIv}&limit=${limit}`;
+  const endPart = beforeSec ? `&endTime=${Math.floor((beforeSec - 1) * 1000)}` : '';
+  const url = `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(clean)}&interval=${binIv}&limit=${limit}${endPart}`;
   const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
   if (!resp.ok) throw new Error(`Binance HTTP ${resp.status}`);
   const arr = await resp.json();
-  return arr.map((k) => ({
+  const mapped = arr.map((k) => ({
     time: Math.floor(Number(k[0]) / 1000),
     open: Number(k[1]),
     high: Number(k[2]),
@@ -453,11 +454,60 @@ async function fetchBinanceCandles(ticker, interval, limit = 600) {
     close: Number(k[4]),
     volume: Number(k[5]),
   }));
+  return beforeSec ? mapped.filter((c) => c.time < beforeSec) : mapped;
 }
 
-async function fetchMoexCandles(ticker, interval) {
+async function fetchBitstampServer(pair, interval, beforeSec = null, limit = 1000) {
+  const stepMap = { '1': 60, '5': 300, '15': 900, '30': 1800, '60': 3600, '240': 14400, D: 86400, W: 86400, M: 86400 };
+  const step = stepMap[interval] || 3600;
+  const endSec = beforeSec ? Math.floor(beforeSec - 1) : Math.floor(Date.now() / 1000);
+  const url = `https://www.bitstamp.net/api/v2/ohlc/${encodeURIComponent(pair)}/?step=${step}&limit=${limit}&end=${endSec}`;
+  const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
+  if (!resp.ok) throw new Error(`Bitstamp HTTP ${resp.status}`);
+  const data = await resp.json();
+  const rows = data?.data?.ohlc;
+  if (!Array.isArray(rows) || !rows.length) throw new Error('Bitstamp empty');
+  let parsed = rows
+    .map((k) => ({
+      time: Number(k.timestamp),
+      open: Number(k.open),
+      high: Number(k.high),
+      low: Number(k.low),
+      close: Number(k.close),
+      volume: Number(k.volume || 0),
+    }))
+    .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0);
+  if (interval === 'W') parsed = aggregateCandles(parsed, 7);
+  if (interval === 'M') parsed = aggregateCandles(parsed, 30);
+  return beforeSec ? parsed.filter((c) => c.time < beforeSec) : parsed;
+}
+
+function combineCandlesServer(c1, c2, op) {
+  const m2 = new Map(c2.map((c) => [c.time, c]));
+  const out = [];
+  for (const a of c1) {
+    const b = m2.get(a.time);
+    if (!b || b.close <= 0 || b.open <= 0 || b.low <= 0 || b.high <= 0) continue;
+    const calc = (x, y) => (op === 'mul' ? x * y : x / y);
+    const open = calc(a.open, b.open);
+    const close = calc(a.close, b.close);
+    const hVal = op === 'mul' ? a.high * b.high : a.high / b.low;
+    const lVal = op === 'mul' ? a.low * b.low : a.low / b.high;
+    out.push({
+      time: a.time,
+      open,
+      high: Math.max(open, close, hVal),
+      low: Math.min(open, close, lVal),
+      close,
+      volume: a.volume + b.volume,
+    });
+  }
+  return out;
+}
+
+async function fetchMoexCandles(ticker, interval, beforeSec = null) {
   const up = ticker.toUpperCase();
-  const isIndex = up === 'IRUS' || up === 'IMOEX' || up === 'RTSI';
+  const isIndex = up === 'IRUS' || up === 'IMOEX' || up === 'RTSI' || up === 'RGBI';
   const sec = up === 'IRUS' ? 'IMOEX' : up;
   const market = isIndex ? 'index' : 'shares';
   const moexIvMap = {
@@ -471,8 +521,16 @@ async function fetchMoexCandles(ticker, interval) {
     W: 7,
     M: 31,
   };
+  const winDaysMap = { '1': 5, '5': 21, '15': 21, '30': 21, '60': 75, '240': 120, D: 730, W: 2190, M: 3650 };
   const mIv = moexIvMap[interval] || 24;
-  const url = `http://iss.moex.com/iss/engines/stock/markets/${market}/securities/${encodeURIComponent(sec)}/candles.json?interval=${mIv}&iss.reverse=true&iss.meta=off`;
+  const winDays = winDaysMap[interval] || 60;
+  const endMs = beforeSec ? beforeSec * 1000 : Date.now();
+  const fromStr = new Date(endMs - winDays * 86400_000).toISOString().slice(0, 10);
+  const tillStr = new Date(endMs).toISOString().slice(0, 10);
+  const rangePart = beforeSec
+    ? `&from=${fromStr}&till=${tillStr}&iss.reverse=true`
+    : `&from=${fromStr}&iss.reverse=true`;
+  const url = `http://iss.moex.com/iss/engines/stock/markets/${market}/securities/${encodeURIComponent(sec)}/candles.json?interval=${mIv}${rangePart}&iss.meta=off`;
   const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
   if (!resp.ok) throw new Error(`MOEX HTTP ${resp.status}`);
   const data = await resp.json();
@@ -493,7 +551,7 @@ async function fetchMoexCandles(ticker, interval) {
         volume: Number(r[idx.volume] || 0),
       };
     })
-    .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
+    .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && (!beforeSec || c.time < beforeSec))
     .reverse();
 
   // Deduplicate ascending timestamps
@@ -504,7 +562,7 @@ async function fetchMoexCandles(ticker, interval) {
   return interval === '240' ? aggregateCandles(dedup, 4) : dedup;
 }
 
-async function fetchYahooCandles(fullSymbol, ticker, interval) {
+async function fetchYahooCandles(fullSymbol, ticker, interval, beforeSec = null) {
   const mapped =
     YAHOO_SYMBOL_MAP[fullSymbol] ||
     (fullSymbol.startsWith('FX:') || fullSymbol.startsWith('FX_IDC:')
@@ -512,18 +570,21 @@ async function fetchYahooCandles(fullSymbol, ticker, interval) {
       : ticker.replace(/\./g, '-'));
 
   const yMap = {
-    '1': { iv: '1m', range: '5d' },
-    '5': { iv: '5m', range: '1mo' },
-    '15': { iv: '15m', range: '1mo' },
-    '30': { iv: '30m', range: '1mo' },
-    '60': { iv: '1h', range: '6mo' },
-    '240': { iv: '1h', range: '1y' },
-    D: { iv: '1d', range: '2y' },
-    W: { iv: '1wk', range: '5y' },
-    M: { iv: '1mo', range: '10y' },
+    '1': { iv: '1m', range: '5d', winSec: 86400 * 5 },
+    '5': { iv: '5m', range: '1mo', winSec: 86400 * 25 },
+    '15': { iv: '15m', range: '1mo', winSec: 86400 * 25 },
+    '30': { iv: '30m', range: '1mo', winSec: 86400 * 25 },
+    '60': { iv: '1h', range: '6mo', winSec: 86400 * 180 },
+    '240': { iv: '1h', range: '1y', winSec: 86400 * 240 },
+    D: { iv: '1d', range: '5y', winSec: 86400 * 1825 },
+    W: { iv: '1wk', range: '10y', winSec: 86400 * 3650 },
+    M: { iv: '1mo', range: 'max', winSec: 86400 * 7300 },
   };
   const cfg = yMap[interval] || yMap.D;
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(mapped)}?interval=${cfg.iv}&range=${cfg.range}`;
+  const rangeQs = beforeSec
+    ? `period1=${Math.max(0, Math.floor(beforeSec - cfg.winSec))}&period2=${Math.floor(beforeSec)}`
+    : `range=${cfg.range}`;
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(mapped)}?interval=${cfg.iv}&${rangeQs}`;
   const resp = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10_000) });
   if (!resp.ok) throw new Error(`Yahoo HTTP ${resp.status}`);
   const data = await resp.json();
@@ -539,6 +600,7 @@ async function fetchYahooCandles(fullSymbol, ticker, interval) {
     const c = q.close?.[i];
     const v = q.volume?.[i] ?? 0;
     if (o == null || h == null || l == null || c == null) continue;
+    if (beforeSec && Number(ts[i]) >= beforeSec) continue;
     if (candles.length && ts[i] <= candles[candles.length - 1].time) continue;
     candles.push({
       time: Number(ts[i]),
@@ -552,105 +614,134 @@ async function fetchYahooCandles(fullSymbol, ticker, interval) {
   return interval === '240' ? aggregateCandles(candles, 4) : candles;
 }
 
-async function fetchOkxCandlesServer(ticker, interval) {
+async function fetchOkxCandlesServer(ticker, interval, beforeSec = null) {
   const clean = ticker.replace(/\.P$/i, '').toUpperCase();
   const base = clean.replace(/(USDT|USDC|USD)$/, '');
   const quote = clean.slice(base.length) || 'USDT';
   const instId = `${base}-${quote === 'USD' ? 'USDT' : quote}`;
   const barMap = { '1': '1m', '5': '5m', '15': '15m', '30': '30m', '60': '1H', '240': '4H', D: '1Dutc', W: '1Wutc', M: '1Mutc' };
-  const url = `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${barMap[interval] || '1H'}&limit=300`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
-  if (!resp.ok) throw new Error(`OKX HTTP ${resp.status}`);
-  const data = await resp.json();
-  if (data?.code !== '0' || !Array.isArray(data.data)) throw new Error('OKX empty');
-  return data.data
-    .map((k) => ({
-      time: Math.floor(Number(k[0]) / 1000),
-      open: Number(k[1]),
-      high: Number(k[2]),
-      low: Number(k[3]),
-      close: Number(k[4]),
-      volume: Number(k[5] || 0),
-    }))
-    .reverse();
+  const bar = barMap[interval] || '1H';
+  let cursorMs = beforeSec ? Math.floor(beforeSec * 1000) : null;
+  const byTime = new Map();
+  for (let p = 0; p < 2; p++) {
+    const ep = cursorMs ? 'history-candles' : 'candles';
+    const afterQs = cursorMs ? `&after=${cursorMs}` : '';
+    const url = `https://www.okx.com/api/v5/market/${ep}?instId=${encodeURIComponent(instId)}&bar=${bar}&limit=300${afterQs}`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    if (!resp.ok) break;
+    const data = await resp.json();
+    if (data?.code !== '0' || !Array.isArray(data.data) || !data.data.length) break;
+    const chunk = data.data
+      .map((k) => ({
+        time: Math.floor(Number(k[0]) / 1000),
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+        volume: Number(k[5] || 0),
+      }))
+      .reverse();
+    for (const c of chunk) {
+      if (!beforeSec || c.time < beforeSec) byTime.set(c.time, c);
+    }
+    cursorMs = chunk[0].time * 1000;
+    if (chunk.length < 50) break;
+  }
+  const out = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+  if (!out.length) throw new Error('OKX empty');
+  return out;
 }
 
-async function fetchKrakenFxServer(pair, interval) {
-  const kIv = { '1': 1, '5': 5, '15': 15, '30': 30, '60': 60, '240': 240, D: 1440, W: 10080, M: 21600 }[interval] || 60;
-  const url = `https://api.kraken.com/0/public/OHLC?pair=${encodeURIComponent(pair)}&interval=${kIv}`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
-  if (!resp.ok) throw new Error(`Kraken HTTP ${resp.status}`);
-  const data = await resp.json();
-  const resObj = data?.result || {};
-  const dataKey = Object.keys(resObj).find((k) => k !== 'last');
-  if (!dataKey || !Array.isArray(resObj[dataKey])) throw new Error('Kraken empty');
-  return resObj[dataKey].map((k) => ({
-    time: Number(k[0]),
-    open: Number(k[1]),
-    high: Number(k[2]),
-    low: Number(k[3]),
-    close: Number(k[4]),
-    volume: Number(k[6] || 0),
-  }));
-}
-
-async function fetchCandlesData(rawSymbol, rawInterval) {
+async function fetchCandlesData(rawSymbol, rawInterval, rawBefore = null) {
   const fullSymbol = sanitizeSymbol(rawSymbol);
   const interval = sanitizeInterval(rawInterval);
-  const cacheKey = `candles:${fullSymbol}:${interval}`;
+  const beforeNum = rawBefore !== null && rawBefore !== undefined && String(rawBefore).trim() !== ''
+    ? Number(rawBefore)
+    : null;
+  const beforeSec = Number.isFinite(beforeNum) && beforeNum > 946684800 && beforeNum < 4102444800
+    ? Math.floor(beforeNum)
+    : null;
+
+  const cacheKey = `candles:${fullSymbol}:${interval}:${beforeSec || 'latest'}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
   const [exRaw, tickRaw] = fullSymbol.includes(':') ? fullSymbol.split(':') : ['', fullSymbol];
   const ex = exRaw.toUpperCase();
-  const ticker = tickRaw.toUpperCase();
-  const krakenDirectFx = new Set(['USDJPY', 'EURUSD', 'GBPUSD', 'USDCHF', 'AUDUSD', 'USDCAD', 'EURGBP', 'EURJPY']);
+  const ticker = tickRaw.toUpperCase().replace(/[/\-]/g, '');
 
   let candles = [];
   let source = '';
   try {
     if (ex === 'BINANCE' || ex === 'OKX' || ex === 'BYBIT' || ex === 'CRYPTO' || ticker.endsWith('USDT')) {
       try {
-        candles = await fetchBinanceCandles(ticker, interval, 600);
-        source = 'Binance Live OHLCV';
+        candles = await fetchBinanceCandles(ticker, interval, 1000, beforeSec);
+        source = 'Binance Live History';
       } catch {
-        candles = await fetchOkxCandlesServer(ticker, interval);
-        source = 'OKX Live OHLCV';
+        candles = await fetchOkxCandlesServer(ticker, interval, beforeSec);
+        source = 'OKX Live History';
       }
     } else if (ex === 'RUS' || ex === 'MOEX') {
-      candles = await fetchMoexCandles(ticker, interval);
-      source = 'МосБиржа (MOEX ISS) Live OHLCV';
-    } else if (krakenDirectFx.has(ticker)) {
+      candles = await fetchMoexCandles(ticker, interval, beforeSec);
+      source = 'МосБиржа (MOEX ISS) Live History';
+    } else if (ticker === 'EURUSD') {
       try {
-        candles = await fetchKrakenFxServer(ticker, interval);
-        source = 'Forex Live OHLCV (Kraken)';
+        candles = await fetchBinanceCandles('EURUSDT', interval, 1000, beforeSec);
+        source = 'Forex Live History (EUR/USD)';
       } catch {
-        candles = await fetchYahooCandles(fullSymbol, ticker, interval);
-        source = 'Global Market Live OHLCV';
+        candles = await fetchBitstampServer('eurusd', interval, beforeSec, 1000);
+        source = 'Forex Live History (Bitstamp)';
       }
+    } else if (ticker === 'GBPUSD') {
+      candles = await fetchBitstampServer('gbpusd', interval, beforeSec, 1000);
+      source = 'Forex Live History (Bitstamp)';
+    } else if (ticker === 'EURGBP') {
+      const [eur, gbp] = await Promise.all([
+        fetchBitstampServer('eurusd', interval, beforeSec, 1000),
+        fetchBitstampServer('gbpusd', interval, beforeSec, 1000),
+      ]);
+      candles = combineCandlesServer(eur, gbp, 'div');
+      source = 'Forex Live History (Bitstamp EUR/GBP)';
+    } else if (ticker === 'USDJPY') {
+      const [btcJpy, btcUsdt] = await Promise.all([
+        fetchBinanceCandles('BTCJPY', interval, 1000, beforeSec),
+        fetchBinanceCandles('BTCUSDT', interval, 1000, beforeSec),
+      ]);
+      candles = combineCandlesServer(btcJpy, btcUsdt, 'div');
+      source = 'Forex Live History (USD/JPY)';
+    } else if (ticker === 'XAUUSD' || ticker === 'GOLD' || ticker === 'GC1!') {
+      candles = await fetchBinanceCandles('PAXGUSDT', interval, 1000, beforeSec);
+      source = 'Gold Spot Live History';
     } else {
-      candles = await fetchYahooCandles(fullSymbol, ticker, interval);
-      source = 'Global Market Live OHLCV';
+      candles = await fetchYahooCandles(fullSymbol, ticker, interval, beforeSec);
+      source = 'Global Market Live History';
     }
   } catch (primaryErr) {
     try {
-      candles = await fetchYahooCandles(fullSymbol, ticker, interval);
-      source = 'Global Market Live OHLCV';
+      candles = await fetchYahooCandles(fullSymbol, ticker, interval, beforeSec);
+      source = 'Global Market Live History';
     } catch (fallbackErr) {
       console.error(`Candles failed for ${fullSymbol} (${interval}):`, primaryErr.message, fallbackErr.message);
-      return { symbol: fullSymbol, interval, source: 'unavailable', candles: [], error: primaryErr.message };
+      return { symbol: fullSymbol, interval, source: 'unavailable', candles: [], hasMore: false, error: primaryErr.message };
     }
   }
 
-  const payload = { symbol: fullSymbol, interval, source, candles, updatedAt: Date.now() };
-  setCache(cacheKey, payload, 20_000);
+  const payload = {
+    symbol: fullSymbol,
+    interval,
+    source,
+    candles,
+    hasMore: candles.length >= 10,
+    updatedAt: Date.now(),
+  };
+  setCache(cacheKey, payload, beforeSec ? 300_000 : 20_000);
   return payload;
 }
 
 app.get('/api/candles', async (req, res) => {
   const fullSymbol = sanitizeSymbol(req.query.symbol);
   const interval = sanitizeInterval(req.query.interval);
-  const payload = await fetchCandlesData(fullSymbol, interval);
+  const payload = await fetchCandlesData(fullSymbol, interval, req.query.before);
   res.json(payload);
 });
 
