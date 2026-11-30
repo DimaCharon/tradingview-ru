@@ -40,3 +40,34 @@ node server/index.js
 # Терминал 2: фронтенд Vite
 npm run dev
 ```
+
+## AI Pine Script® Testing & Optimization API v2 (Arena.ai / ChatGPT / Claude)
+
+Сервер включает полный REST API для автономного тестирования, автоисправления, мультирыночного батч-теста и оптимизации индикаторов/стратегий Pine Script® v5/v6 на реальных живых свечах (до 3000 баров):
+
+- `GET /api/v1/ai/guide` — краткий гайд для ИИ-агентов (публичный)
+- `GET /api/v1/ai/openapi.json` — OpenAPI 3.1 схема для ChatGPT Custom Actions / Arena.ai / MCP
+- `GET /api/v1/ai/status` — проверка API-ключа и готовности движка
+- `POST /api/v1/ai/indicators/verify` — валидация Pine v5/v6, `autoFix`, бэктест стратегии и расчёт экспирационного винрейта BUY/SELL сигналов (`expiryBars: [1, 3, 5]`)
+- `POST /api/v1/ai/indicators/batch-test` — тест одного скрипта сразу на до 12 парах/таймфреймах
+- `POST /api/v1/ai/indicators/optimize` — перебор сетки параметров (`paramGrid`, до 40 комбинаций)
+- `GET /api/v1/ai/candles?symbol=FX:EURGBP&interval=5&bars=1500` — загрузка реальных свечей OHLCV
+
+### 1-Click Cloud Deploy (Render.com / Hugging Face Spaces / Docker)
+
+В корне уже готовы `render.yaml` и `Dockerfile`. При деплое задайте переменную окружения:
+
+```env
+AI_API_KEYS=tvru_ai_live_ВАШ_КЛЮЧ_ИЗ_АДМИНКИ
+```
+
+Затем укажите выданный HTTPS URL в **Личный кабинет → API для ИИ** и нажмите **«Скопировать промпт для Arena.ai / ChatGPT»**.
+
+### Headless CLI (прямой запуск из репозитория для Arena.ai Agent Mode)
+
+```bash
+node scripts/ai-verify.mjs --file ./indicator.pine --symbol FX:EURGBP --interval 5 --bars 1500 --expiry 1,3,5
+node scripts/ai-verify.mjs --file ./indicator.pine --batch FX:EURGBP:5,FX:USDJPY:5,BINANCE:BTCUSDT:15 --bars 1000
+node scripts/ai-verify.mjs --file ./strategy.pine --symbol BINANCE:BTCUSDT --interval 60 --optimize '{"fastLen":[7,9,12],"slowLen":[21,26,34]}'
+```
+

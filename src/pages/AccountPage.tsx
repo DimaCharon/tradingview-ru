@@ -23,6 +23,8 @@ import {
   RefreshCw,
   Code2,
   Lock,
+  Server,
+  Sparkles,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PRICING_PLANS } from '../data/brokers';
@@ -36,12 +38,15 @@ import {
 import {
   ALL_AI_SCOPES,
   buildAiToolSchema,
+  buildArenaPrompt,
   buildOpenApiSpec,
   getApiBaseUrl,
+  getCustomAiBackendUrl,
+  setCustomAiBackendUrl,
 } from '../utils/aiBridge';
 
 type AccountTab = 'profile' | 'security' | 'ai-api' | 'users';
-type SnippetTab = 'curl' | 'python' | 'openapi' | 'tool-schema' | 'browser-bridge';
+type SnippetTab = 'arena-prompt' | 'curl' | 'python' | 'openapi' | 'tool-schema' | 'browser-bridge';
 
 const AVATAR_COLORS = ['#2962ff', '#089981', '#7e57c2', '#f57c00', '#e91e63', '#00acc1'];
 
@@ -106,13 +111,21 @@ export const AccountPage: React.FC = () => {
 
   // AI Playground state
   const [selectedKeyId, setSelectedKeyId] = useState<string>(aiApiKeys[0]?.id || '');
-  const [testSymbol, setTestSymbol] = useState('BINANCE:BTCUSDT');
-  const [testInterval, setTestInterval] = useState('60');
+  const [testSymbol, setTestSymbol] = useState('FX:EURGBP');
+  const [testInterval, setTestInterval] = useState('5');
   const [testAutoFix, setTestAutoFix] = useState(true);
   const [testCode, setTestCode] = useState(PINE_LAB_TEMPLATES[0].code);
   const [testRunning, setTestRunning] = useState(false);
   const [testResult, setTestResult] = useState<AiVerifyIndicatorResponse | null>(null);
-  const [snippetTab, setSnippetTab] = useState<SnippetTab>('curl');
+  const [snippetTab, setSnippetTab] = useState<SnippetTab>('arena-prompt');
+
+  // Remote AI Backend Server URL (for Render / Hugging Face Spaces / Railway / VPS)
+  const [backendUrlInput, setBackendUrlInput] = useState<string>(() => getCustomAiBackendUrl());
+  const [backendCheckState, setBackendCheckState] = useState<{
+    checking: boolean;
+    ok?: boolean;
+    message?: string;
+  }>({ checking: false });
 
   // Admin Create User + Grant Subscription by ID/Email state
   const [newUserName, setNewUserName] = useState('');
@@ -163,28 +176,41 @@ export const AccountPage: React.FC = () => {
     );
   }
 
-  const baseUrl = getApiBaseUrl();
+  const baseUrl = backendUrlInput.trim().replace(/\/+$/, '') || getApiBaseUrl();
   const sampleKey = activeSelectedKey?.key || 'tvru_ai_live_YOUR_API_KEY';
 
-  const curlSnippet = `curl -X POST "${baseUrl}/api/v1/ai/indicators/verify" \\
+  const arenaPromptSnippet = buildArenaPrompt(baseUrl, sampleKey, testSymbol, testInterval);
+
+  const curlSnippet = `# 1. Проверка синтаксиса + бэктест + винрейт сигналов (экспирация 1/3/5 свечей)
+curl -X POST "${baseUrl}/api/v1/ai/indicators/verify" \\
   -H "Authorization: Bearer ${sampleKey}" \\
   -H "Content-Type: application/json" \\
   -d '{
     "symbol": "${testSymbol}",
     "interval": "${testInterval}",
+    "bars": 1500,
+    "expiryBars": [1, 3, 5],
     "autoFix": true,
     "code": "//@version=6\\nindicator(\\"AI Check EMA\\", overlay=true)\\nema20 = ta.ema(close, 20)\\nplot(ema20, color=#2962ff)"
-  }'`;
+  }'
+
+# 2. Массовый тест сразу на нескольких парах (batch-test)
+curl -X POST "${baseUrl}/api/v1/ai/indicators/batch-test" \\
+  -H "Authorization: Bearer ${sampleKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"code":"//@version=6\\n...","bars":1000,"targets":[{"symbol":"FX:EURGBP","interval":"5"},{"symbol":"FX:USDJPY","interval":"5"},{"symbol":"BINANCE:BTCUSDT","interval":"15"}]}'`;
 
   const pythonSnippet = `import requests
 
-API_URL = "${baseUrl}/api/v1/ai/indicators/verify"
-API_KEY = "${sampleKey}"
+BASE_URL = "${baseUrl}"
+HEADERS = {"Authorization": "Bearer ${sampleKey}"}
 
 pine_code = """//@version=6
 strategy("AI EMA Cross", overlay=true)
-fast = ta.ema(close, 9)
-slow = ta.ema(close, 21)
+fastLen = input.int(9, "Fast")
+slowLen = input.int(21, "Slow")
+fast = ta.ema(close, fastLen)
+slow = ta.ema(close, slowLen)
 if ta.crossover(fast, slow)
     strategy.entry("Long", strategy.long)
 if ta.crossunder(fast, slow)
@@ -193,15 +219,25 @@ plot(fast, color=#2962ff)
 plot(slow, color=#ff9800)
 """
 
-resp = requests.post(
-    API_URL,
-    headers={"Authorization": f"Bearer {API_KEY}"},
-    json={"code": pine_code, "symbol": "${testSymbol}", "interval": "${testInterval}", "autoFix": True},
+# 1) Проверка + бэктест на 1500 реальных свечах
+report = requests.post(
+    f"{BASE_URL}/api/v1/ai/indicators/verify",
+    headers=HEADERS,
+    json={"code": pine_code, "symbol": "${testSymbol}", "interval": "${testInterval}", "bars": 1500, "expiryBars": [1, 3, 5], "autoFix": True},
     timeout=30,
-)
-report = resp.json()
+).json()
 print("TV Compatible:", report["validation"]["compatibleWithTradingView"])
-print("Backtest:", report.get("backtest"))`;
+print("Signals:", report.get("signals", {}).get("expiryStats"))
+print("Backtest:", report.get("backtest"))
+
+# 2) Оптимизация параметров (до 40 комбинаций)
+opt = requests.post(
+    f"{BASE_URL}/api/v1/ai/indicators/optimize",
+    headers=HEADERS,
+    json={"code": pine_code, "symbol": "${testSymbol}", "interval": "${testInterval}", "bars": 1000, "metric": "profitFactor", "paramGrid": {"fastLen": [7, 9, 12], "slowLen": [21, 26, 34]}},
+    timeout=60,
+).json()
+print("Best params:", opt.get("best"))`;
 
   const openApiSnippet = JSON.stringify(buildOpenApiSpec(baseUrl), null, 2);
   const toolSchemaSnippet = JSON.stringify(buildAiToolSchema(), null, 2);
@@ -216,19 +252,12 @@ indicator("AI Check RSI", overlay=false)
 r = ta.rsi(close, 14)
 plot(r, "RSI", color=#7e57c2)\`
 });
-console.log(report);
-
-// Или через window.postMessage (для Chrome-расширений / iframe-интеграций):
-window.postMessage({
-  type: "TVRU_AI_REQUEST",
-  requestId: "req-1",
-  apiKey: "${sampleKey}",
-  action: "verifyIndicator",
-  payload: { symbol: "${testSymbol}", interval: "${testInterval}", code: "..." }
-}, "*");`;
+console.log(report);`;
 
   const activeSnippetText =
-    snippetTab === 'curl'
+    snippetTab === 'arena-prompt'
+      ? arenaPromptSnippet
+      : snippetTab === 'curl'
       ? curlSnippet
       : snippetTab === 'python'
       ? pythonSnippet
@@ -237,6 +266,46 @@ window.postMessage({
       : snippetTab === 'tool-schema'
       ? toolSchemaSnippet
       : browserBridgeSnippet;
+
+  const handleSaveBackendUrl = () => {
+    const clean = setCustomAiBackendUrl(backendUrlInput);
+    setBackendUrlInput(clean);
+    pushToast(
+      clean ? 'URL AI-сервера сохранён' : 'URL сброшен на текущий домен',
+      clean || getApiBaseUrl(),
+      'success'
+    );
+  };
+
+  const handleCheckBackend = async () => {
+    const target = baseUrl.replace(/\/+$/, '');
+    setBackendCheckState({ checking: true });
+    try {
+      const resp = await fetch(`${target}/api/v1/ai/status`, {
+        headers: { Authorization: `Bearer ${sampleKey}` },
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.ok) {
+        setBackendCheckState({
+          checking: false,
+          ok: true,
+          message: `Сервер онлайн (API v${data.apiVersion || '2.0'} · Pine Engine: ${data.engineReady ? 'OK' : 'OFF'} · Ключ: ${data.keyName})`,
+        });
+      } else {
+        setBackendCheckState({
+          checking: false,
+          ok: false,
+          message: `HTTP ${resp.status}: ${data?.error || 'Сервер не принял ключ (проверьте AI_API_KEYS на сервере)'}`,
+        });
+      }
+    } catch {
+      setBackendCheckState({
+        checking: false,
+        ok: false,
+        message: 'Сервер недоступен по HTTP (на GitHub Pages требуется развернуть backend на Render / HF Spaces / VPS).',
+      });
+    }
+  };
 
   const handleIssueKey = (e: React.FormEvent) => {
     e.preventDefault();
@@ -579,6 +648,109 @@ window.postMessage({
       {/* ==================== TAB 3: ADMIN AI API KEYS & INDICATOR VERIFICATION ==================== */}
       {tab === 'ai-api' && isAdmin && (
         <div className="space-y-6">
+          {/* Quick Connect Card for Arena.ai / ChatGPT / Render Cloud Backend */}
+          <div className="rounded-2xl bg-gradient-to-br from-[#2962ff]/10 via-white to-[#089981]/8 dark:from-[#2962ff]/15 dark:via-[#1e222d] dark:to-[#089981]/10 border border-[#2962ff]/30 p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1 max-w-2xl">
+                <h2 className="text-base font-bold flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-[#2962ff]" />
+                  Подключение Arena.ai / ChatGPT / Claude к тестированию индикаторов
+                </h2>
+                <p className="text-xs text-[#6a6d78] dark:text-[#b2b5be]">
+                  Внешний ИИ умеет сам вызывать <code className="font-mono text-[#2962ff]">/api/v1/ai/indicators/verify</code>,{' '}
+                  <code className="font-mono text-[#2962ff]">/batch-test</code> (до 12 пар сразу) и{' '}
+                  <code className="font-mono text-[#2962ff]">/optimize</code> (подбор параметров) на до 3000 реальных свечей.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  copyText(
+                    arenaPromptSnippet,
+                    'arena-quick-prompt',
+                    'Готовый промпт для Arena.ai / ChatGPT скопирован!'
+                  )
+                }
+                className="px-4 py-2 rounded-xl bg-[#2962ff] hover:bg-[#1e53e5] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm whitespace-nowrap"
+              >
+                {copiedId === 'arena-quick-prompt' ? (
+                  <Check className="w-4 h-4" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                Скопировать промпт для Arena.ai / ChatGPT
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+              <div className="lg:col-span-7">
+                <label className="block text-[11px] font-semibold text-[#6a6d78] dark:text-[#b2b5be] mb-1 flex items-center gap-1.5">
+                  <Server className="w-3.5 h-3.5 text-[#2962ff]" />
+                  URL вашего облачного AI-сервера (Render / Hugging Face Spaces / VPS)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    value={backendUrlInput}
+                    onChange={(e) => setBackendUrlInput(e.target.value)}
+                    placeholder="https://tradingview-ru-ai-api.onrender.com (оставьте пустым для текущего домена)"
+                    className="flex-1 h-9 px-3 rounded-lg bg-white dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39] text-xs font-mono outline-none focus:border-[#2962ff]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveBackendUrl}
+                    className="h-9 px-3.5 rounded-lg bg-[#131722] dark:bg-[#2a2e39] hover:opacity-90 text-white text-xs font-semibold whitespace-nowrap"
+                  >
+                    Сохранить
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCheckBackend}
+                    disabled={backendCheckState.checking}
+                    className="h-9 px-3.5 rounded-lg bg-[#089981] hover:bg-[#067a67] disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+                  >
+                    {backendCheckState.checking ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    )}
+                    Проверить
+                  </button>
+                </div>
+                {backendCheckState.message && (
+                  <div
+                    className={`mt-1.5 text-[11px] font-medium flex items-center gap-1.5 ${
+                      backendCheckState.ok ? 'text-[#089981]' : 'text-[#f23645]'
+                    }`}
+                  >
+                    {backendCheckState.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{backendCheckState.message}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5 text-[11px] rounded-xl bg-white/80 dark:bg-[#131722]/90 border border-[#e0e3eb] dark:border-[#2a2e39] p-2.5 leading-relaxed">
+                <div className="font-bold text-[#131722] dark:text-[#d1d4dc] mb-0.5">
+                  Как запустить свой REST API за 2 минуты (бесплатно):
+                </div>
+                <ol className="list-decimal list-inside space-y-0.5 text-[#6a6d78] dark:text-[#9ea4b2]">
+                  <li>
+                    Подключите репо <code className="font-mono">DimaCharon/tradingview-ru</code> на{' '}
+                    <strong>Render.com</strong> (файл <code className="font-mono">render.yaml</code> уже в репо) или{' '}
+                    <strong>HF Spaces</strong> (Docker).
+                  </li>
+                  <li>
+                    В Environment Variables добавьте <code className="font-mono text-[#2962ff]">AI_API_KEYS</code> = ваш ключ ниже.
+                  </li>
+                  <li>Вставьте выданный HTTPS URL в поле слева и скопируйте промпт в Arena.ai!</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+
           {/* Top Row: Issue Key Form + Keys List */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Issue New API Key */}
@@ -862,12 +1034,15 @@ window.postMessage({
                   onChange={(e) => setTestSymbol(e.target.value)}
                   className="w-full h-9 px-2.5 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39]"
                 >
+                  <option value="FX:EURGBP">FX:EURGBP (Forex Live)</option>
+                  <option value="FX:USDJPY">FX:USDJPY (Forex Live)</option>
+                  <option value="FX:EURUSD">FX:EURUSD (Forex Live)</option>
                   <option value="BINANCE:BTCUSDT">BINANCE:BTCUSDT (Crypto Live)</option>
                   <option value="BINANCE:ETHUSDT">BINANCE:ETHUSDT (Crypto Live)</option>
+                  <option value="OANDA:XAUUSD">OANDA:XAUUSD (Gold Live)</option>
                   <option value="RUS:SBER">RUS:SBER (MOEX Live)</option>
                   <option value="RUS:GAZP">RUS:GAZP (MOEX Live)</option>
                   <option value="NASDAQ:AAPL">NASDAQ:AAPL (US Stocks)</option>
-                  <option value="TVC:GOLD">TVC:GOLD (XAUUSD)</option>
                 </select>
               </div>
               <div>
@@ -877,6 +1052,8 @@ window.postMessage({
                   onChange={(e) => setTestInterval(e.target.value)}
                   className="w-full h-9 px-2.5 rounded-lg bg-[#f0f3fa] dark:bg-[#131722] border border-[#e0e3eb] dark:border-[#2a2e39]"
                 >
+                  <option value="1">1 минута</option>
+                  <option value="5">5 минут</option>
                   <option value="15">15 минут</option>
                   <option value="60">1 час</option>
                   <option value="240">4 часа</option>
@@ -1025,8 +1202,9 @@ window.postMessage({
 
             <div className="flex items-center gap-1.5 overflow-x-auto tv-hide-scrollbar">
               {[
-                { id: 'curl' as SnippetTab, label: 'cURL (REST API)' },
-                { id: 'python' as SnippetTab, label: 'Python (ИИ-агент)' },
+                { id: 'arena-prompt' as SnippetTab, label: '✨ Промпт для Arena.ai / ChatGPT' },
+                { id: 'curl' as SnippetTab, label: 'cURL (REST API v2)' },
+                { id: 'python' as SnippetTab, label: 'Python (Verify + Optimize)' },
                 { id: 'openapi' as SnippetTab, label: 'OpenAPI 3.1 (GPT Actions)' },
                 { id: 'tool-schema' as SnippetTab, label: 'OpenAI / Claude Tool JSON' },
                 { id: 'browser-bridge' as SnippetTab, label: 'Browser JS Bridge (GitHub Pages)' },

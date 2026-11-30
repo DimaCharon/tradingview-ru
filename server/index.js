@@ -747,24 +747,185 @@ app.get('/api/candles', async (req, res) => {
 
 // ==================== AI INDICATOR VERIFICATION REST API v1 ====================
 function loadAiStore() {
+  let store = { keys: [], scripts: [], logs: [] };
   try {
     if (fs.existsSync(aiStorePath)) {
-      return JSON.parse(fs.readFileSync(aiStorePath, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(aiStorePath, 'utf8'));
+      store = {
+        keys: Array.isArray(parsed.keys) ? parsed.keys : [],
+        scripts: Array.isArray(parsed.scripts) ? parsed.scripts : [],
+        logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+      };
     }
   } catch {}
-  return { keys: [], scripts: [], logs: [] };
+
+  // Hydrate persistent cloud environment API keys (AI_API_KEYS / AI_API_KEY) — survives Render/Docker restarts!
+  const envRaw = String(process.env.AI_API_KEYS || process.env.AI_API_KEY || '').trim();
+  if (envRaw) {
+    let envTokens = [];
+    if (envRaw.startsWith('[')) {
+      try {
+        const arr = JSON.parse(envRaw);
+        if (Array.isArray(arr)) envTokens = arr.map((x) => (typeof x === 'string' ? x : x?.key)).filter(Boolean);
+      } catch {}
+    } else {
+      envTokens = envRaw.split(/[,\s;]+/).map((s) => s.trim()).filter(Boolean);
+    }
+    const existingSet = new Set(store.keys.map((k) => k.key));
+    envTokens.forEach((tok, idx) => {
+      if (tok.length < 16 || existingSet.has(tok)) return;
+      existingSet.add(tok);
+      store.keys.unshift({
+        id: `env-key-${idx + 1}`,
+        name: `Cloud Env AI Key #${idx + 1}`,
+        key: tok,
+        prefix: `${tok.slice(0, 16)}...${tok.slice(-4)}`,
+        createdAt: new Date().toISOString(),
+        active: true,
+        scopes: ['pine:validate', 'pine:backtest', 'market:read', 'scripts:read', 'scripts:write'],
+        rateLimitPerMin: 120,
+        requestCount: 0,
+        fromEnv: true,
+      });
+    });
+  }
+  return store;
 }
 
 function saveAiStore(store) {
   try {
-    fs.writeFileSync(aiStorePath, JSON.stringify(store, null, 2), 'utf8');
+    const cleanStore = {
+      ...store,
+      keys: (store.keys || []).filter((k) => !k.fromEnv),
+    };
+    fs.writeFileSync(aiStorePath, JSON.stringify(cleanStore, null, 2), 'utf8');
   } catch {}
+}
+
+// Fetch up to 3,000 real historical candles by chaining paginated fetchCandlesData calls
+async function fetchMultiPageCandles(symbol, interval, targetBars = 1000) {
+  const capped = Math.max(100, Math.min(3000, Number(targetBars) || 1000));
+  let all = [];
+  let source = '';
+  let before = null;
+  const maxPages = Math.min(4, Math.ceil(capped / 800) + 1);
+
+  for (let p = 0; p < maxPages && all.length < capped; p++) {
+    const resp = await fetchCandlesData(symbol, interval, before);
+    if (!source && resp.source) source = resp.source;
+    const chunk = Array.isArray(resp.candles) ? resp.candles : [];
+    if (!chunk.length) break;
+    const byTime = new Map();
+    for (const c of chunk) byTime.set(c.time, c);
+    for (const c of all) byTime.set(c.time, c);
+    all = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+    const oldest = all[0]?.time;
+    if (!oldest || oldest === before || !resp.hasMore) break;
+    before = oldest;
+  }
+  return { candles: all.slice(-capped), source: source || 'Live OHLCV' };
+}
+
+// Evaluate indicator BUY/SELL markers + fixed-expiry forward-return win rates (ideal for Pocket Option / Signal indicators!)
+function evaluateIndicatorSignals(result, candles, expiryBars = [1, 3, 5]) {
+  const markers = Array.isArray(result.markers) ? result.markers : [];
+  const timeToIdx = new Map();
+  candles.forEach((c, i) => timeToIdx.set(c.time, i));
+
+  const classify = (m) => {
+    const txt = String(m.text || '').toLowerCase();
+    const shape = String(m.shape || '').toLowerCase();
+    const pos = String(m.position || '').toLowerCase();
+    if (/cancel|отмен|wait|watch|ждж|флэт|skip/.test(txt)) return 'other';
+    if (/(^|\b)(buy|call|long|вверх|покуп|лонг|up)(\b|$)|▲|⬆/.test(txt)) return 'buy';
+    if (/(^|\b)(sell|put|short|вниз|продаж|шорт|down)(\b|$)|▼|⬇/.test(txt)) return 'sell';
+    if (shape === 'arrowup' || pos === 'belowbar') return 'buy';
+    if (shape === 'arrowdown' || pos === 'abovebar') return 'sell';
+    return 'other';
+  };
+
+  let buyCount = 0;
+  let sellCount = 0;
+  let otherCount = 0;
+  const directional = [];
+
+  for (const m of markers) {
+    const side = classify(m);
+    if (side === 'buy') buyCount++;
+    else if (side === 'sell') sellCount++;
+    else otherCount++;
+    const idx = timeToIdx.get(m.time);
+    if ((side === 'buy' || side === 'sell') && idx !== undefined) {
+      directional.push({ side, idx, time: m.time, text: m.text || side.toUpperCase(), entryPrice: candles[idx].close });
+    }
+  }
+
+  const cleanHorizons = (Array.isArray(expiryBars) ? expiryBars : [1, 3, 5])
+    .map((n) => Math.max(1, Math.min(100, Math.round(Number(n)))))
+    .filter((n, i, a) => Number.isFinite(n) && a.indexOf(n) === i)
+    .slice(0, 8);
+
+  const expiryStats = cleanHorizons.map((h) => {
+    let total = 0;
+    let wins = 0;
+    let losses = 0;
+    let draws = 0;
+    let avgMovePct = 0;
+    for (const sig of directional) {
+      const exitIdx = sig.idx + h;
+      if (exitIdx >= candles.length) continue;
+      const entry = sig.entryPrice;
+      const exit = candles[exitIdx].close;
+      if (!entry || !exit) continue;
+      const diffPct = ((exit - entry) / entry) * 100 * (sig.side === 'buy' ? 1 : -1);
+      total++;
+      avgMovePct += diffPct;
+      if (diffPct > 0) wins++;
+      else if (diffPct < 0) losses++;
+      else draws++;
+    }
+    return {
+      expiryBars: h,
+      evaluatedSignals: total,
+      wins,
+      losses,
+      draws,
+      winRatePct: total > 0 ? Number(((wins / total) * 100).toFixed(2)) : null,
+      avgFavorableMovePct: total > 0 ? Number((avgMovePct / total).toFixed(4)) : null,
+    };
+  });
+
+  const plotsSummary = (result.plots || []).slice(0, 20).map((p) => {
+    const vals = (p.data || []).map((d) => d.value).filter((v) => v !== null && Number.isFinite(v));
+    return {
+      title: p.title,
+      nonNullCount: vals.length,
+      lastValue: vals.length ? Number(vals[vals.length - 1].toFixed(6)) : null,
+      minValue: vals.length ? Number(Math.min(...vals).toFixed(6)) : null,
+      maxValue: vals.length ? Number(Math.max(...vals).toFixed(6)) : null,
+    };
+  });
+
+  return {
+    totalMarkers: markers.length,
+    buyCount,
+    sellCount,
+    otherCount,
+    expiryStats,
+    plotsSummary,
+    recentSignals: directional.slice(-20).map((s) => ({
+      time: new Date(s.time * 1000).toISOString(),
+      side: s.side.toUpperCase(),
+      text: s.text,
+      entryPrice: s.entryPrice,
+    })),
+  };
 }
 
 let aiStore = loadAiStore();
 const aiKeyRateBuckets = new Map();
 
-// CORS middleware for external AI agents (ChatGPT Actions, Claude MCP, Python SDKs)
+// CORS middleware for external AI agents (Arena.ai, ChatGPT Actions, Claude MCP, Python SDKs)
 app.use('/api/v1/ai', (req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -787,9 +948,12 @@ app.post('/api/admin/sync-keys', (req, res) => {
   if (!incoming || incoming.length > 200) {
     return res.status(400).json({ ok: false, error: 'Valid keys array (max 200) required' });
   }
-  aiStore.keys = incoming.filter(
+  const envKeys = (aiStore.keys || []).filter((k) => k.fromEnv);
+  const synced = incoming.filter(
     (k) => k && typeof k.key === 'string' && k.key.startsWith('tvru_ai_live_') && k.key.length >= 24
   );
+  const seen = new Set(envKeys.map((k) => k.key));
+  aiStore.keys = [...envKeys, ...synced.filter((k) => !seen.has(k.key))];
   saveAiStore(aiStore);
   res.json({ ok: true, count: aiStore.keys.length });
 });
@@ -809,7 +973,6 @@ function requireAiKey(requiredScope) {
         error: 'Missing Authorization: Bearer <tvru_ai_live_...> or X-API-Key header',
       });
     }
-    // Timing-safe linear match against all active keys
     const matched = (aiStore.keys || []).find((k) => safeEqualStr(k.key, token));
     if (!matched) {
       return res.status(401).json({ ok: false, status: 401, error: 'Invalid AI API key' });
@@ -827,7 +990,6 @@ function requireAiKey(requiredScope) {
         error: `API key missing required scope: ${requiredScope}`,
       });
     }
-    // Enforce per-key rateLimitPerMin
     const limitPerMin = Math.max(1, Math.min(600, Number(matched.rateLimitPerMin) || 60));
     const now = Date.now();
     let bucket = aiKeyRateBuckets.get(matched.id);
@@ -853,33 +1015,220 @@ function requireAiKey(requiredScope) {
   };
 }
 
+// Public AI Agent Guide (Arena.ai / ChatGPT / Claude can read this immediately!)
+app.get('/api/v1/ai/guide', (req, res) => {
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  const guide = {
+    service: 'TradingView RU — AI Pine Script® Testing & Optimization API v2',
+    baseUrl,
+    auth: 'Send header: Authorization: Bearer <tvru_ai_live_...> (or X-API-Key: <key>)',
+    openapiUrl: `${baseUrl}/api/v1/ai/openapi.json`,
+    endpoints: [
+      { method: 'GET', path: '/api/v1/ai/status', desc: 'Verify API key, scopes & Pine engine readiness' },
+      {
+        method: 'POST',
+        path: '/api/v1/ai/indicators/verify',
+        desc: 'Validate Pine v5/v6 syntax, auto-fix issues, run full strategy backtest AND indicator BUY/SELL expiry win-rate stats on up to 3,000 real OHLCV candles',
+        bodyExample: {
+          symbol: 'FX:EURGBP',
+          interval: '5',
+          bars: 1500,
+          expiryBars: [1, 3, 5],
+          autoFix: true,
+          inputOverrides: {},
+          code: '//@version=6\nindicator("Test", overlay=true)\nplot(ta.ema(close, 20))',
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/ai/indicators/batch-test',
+        desc: 'Test one Pine script across up to 12 symbol/timeframe pairs in a single call',
+        bodyExample: {
+          code: '//@version=6\n...',
+          bars: 1000,
+          expiryBars: [1, 3, 5],
+          targets: [
+            { symbol: 'FX:EURGBP', interval: '5' },
+            { symbol: 'FX:USDJPY', interval: '5' },
+            { symbol: 'BINANCE:BTCUSDT', interval: '15' },
+          ],
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/ai/indicators/optimize',
+        desc: 'Grid-search up to 40 input parameter combinations on real OHLCV candles and return top 10 ranked configs',
+        bodyExample: {
+          code: '//@version=6\n...',
+          symbol: 'BINANCE:BTCUSDT',
+          interval: '60',
+          bars: 1000,
+          metric: 'profitFactor',
+          paramGrid: { fastLen: [7, 9, 12], slowLen: [21, 26, 34] },
+        },
+      },
+      { method: 'GET', path: '/api/v1/ai/candles?symbol=FX:EURGBP&interval=5&bars=1500', desc: 'Fetch up to 3,000 live historical OHLCV candles (supports ?before=<unixSec>)' },
+      { method: 'GET', path: '/api/v1/ai/scripts', desc: 'List saved Pine scripts on the server' },
+      { method: 'POST', path: '/api/v1/ai/scripts', desc: 'Save a verified Pine script { name, code }' },
+      { method: 'GET', path: '/api/v1/ai/logs', desc: 'Recent AI verification audit logs' },
+    ],
+  };
+  if (req.query.format === 'text') {
+    res.type('text/plain').send(JSON.stringify(guide, null, 2));
+    return;
+  }
+  res.json(guide);
+});
+
+// Complete valid OpenAPI 3.1.0 schema (compatible with ChatGPT Custom GPT Actions, Arena.ai, Claude MCP, LangChain)
 app.get('/api/v1/ai/openapi.json', (req, res) => {
   const baseUrl = `${req.protocol}://${req.get('host')}`;
   res.json({
     openapi: '3.1.0',
     info: {
-      title: 'TradingView RU — AI Pine Script® Verification API',
-      version: '1.0.0',
-      description: 'Verify, auto-fix, and backtest Pine Script® v5/v6 indicators and strategies on live OHLCV candles.',
+      title: 'TradingView RU — AI Pine Script® Testing & Optimization API',
+      version: '2.0.0',
+      description:
+        'Validate, auto-fix, backtest, batch-test, and optimize Pine Script® v5/v6 indicators and strategies on real multi-market OHLCV candles (Forex, Crypto, MOEX, Gold, US Stocks).',
     },
     servers: [{ url: baseUrl }],
     components: {
       securitySchemes: {
         BearerAuth: { type: 'http', scheme: 'bearer' },
       },
+      schemas: {
+        VerifyRequest: {
+          type: 'object',
+          required: ['code'],
+          properties: {
+            code: { type: 'string', description: 'Full Pine Script v5 or v6 source code' },
+            symbol: { type: 'string', default: 'BINANCE:BTCUSDT', description: 'TradingView symbol e.g. FX:EURGBP, FX:USDJPY, BINANCE:BTCUSDT, RUS:SBER, OANDA:XAUUSD' },
+            interval: { type: 'string', enum: ['1', '5', '15', '30', '60', '240', 'D', 'W', 'M'], default: '60' },
+            bars: { type: 'integer', minimum: 100, maximum: 3000, default: 1000 },
+            expiryBars: { type: 'array', items: { type: 'integer' }, default: [1, 3, 5], description: 'Forward bar horizons for BUY/SELL signal win-rate analysis' },
+            inputOverrides: { type: 'object', additionalProperties: true, description: 'Override input.* values by varName or id' },
+            autoFix: { type: 'boolean', default: true },
+          },
+        },
+        BatchTestRequest: {
+          type: 'object',
+          required: ['code', 'targets'],
+          properties: {
+            code: { type: 'string' },
+            bars: { type: 'integer', minimum: 100, maximum: 2000, default: 1000 },
+            expiryBars: { type: 'array', items: { type: 'integer' }, default: [1, 3, 5] },
+            inputOverrides: { type: 'object', additionalProperties: true },
+            targets: {
+              type: 'array',
+              maxItems: 12,
+              items: {
+                type: 'object',
+                required: ['symbol', 'interval'],
+                properties: {
+                  symbol: { type: 'string' },
+                  interval: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+        OptimizeRequest: {
+          type: 'object',
+          required: ['code', 'paramGrid'],
+          properties: {
+            code: { type: 'string' },
+            symbol: { type: 'string', default: 'BINANCE:BTCUSDT' },
+            interval: { type: 'string', default: '60' },
+            bars: { type: 'integer', minimum: 100, maximum: 2000, default: 1000 },
+            metric: { type: 'string', enum: ['profitFactor', 'netProfitPct', 'winRatePct', 'expiryWinRate'], default: 'profitFactor' },
+            expiryBar: { type: 'integer', default: 3 },
+            paramGrid: {
+              type: 'object',
+              description: 'Map of Pine input varName/id to array of candidate values (max 40 combinations)',
+              additionalProperties: { type: 'array', items: {} },
+            },
+          },
+        },
+        SaveScriptRequest: {
+          type: 'object',
+          required: ['name', 'code'],
+          properties: {
+            name: { type: 'string' },
+            code: { type: 'string' },
+          },
+        },
+      },
     },
     security: [{ BearerAuth: [] }],
     paths: {
-      '/api/v1/ai/status': { get: { operationId: 'getAiApiStatus', summary: 'Check API key status & scopes' } },
+      '/api/v1/ai/status': {
+        get: {
+          operationId: 'getAiApiStatus',
+          summary: 'Check API key status, scopes, and Pine engine readiness',
+          responses: { '200': { description: 'Status JSON' } },
+        },
+      },
       '/api/v1/ai/indicators/verify': {
         post: {
           operationId: 'verifyPineIndicator',
-          summary: 'Validate Pine Script® v5/v6 and run live OHLCV backtest',
+          summary: 'Validate Pine Script v5/v6, auto-fix, run strategy backtest and BUY/SELL expiry win-rate analysis',
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/VerifyRequest' } } },
+          },
+          responses: { '200': { description: 'Verification & backtest report' } },
+        },
+      },
+      '/api/v1/ai/indicators/batch-test': {
+        post: {
+          operationId: 'batchTestPineIndicator',
+          summary: 'Test one Pine script across multiple symbols and timeframes in one call',
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/BatchTestRequest' } } },
+          },
+          responses: { '200': { description: 'Multi-market batch test results' } },
+        },
+      },
+      '/api/v1/ai/indicators/optimize': {
+        post: {
+          operationId: 'optimizePineParameters',
+          summary: 'Grid-search Pine input parameters on live OHLCV data and rank best configurations',
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/OptimizeRequest' } } },
+          },
+          responses: { '200': { description: 'Top ranked parameter combinations' } },
+        },
+      },
+      '/api/v1/ai/candles': {
+        get: {
+          operationId: 'getHistoricalCandles',
+          summary: 'Fetch real historical OHLCV candles (supports multi-page bars up to 3000)',
+          parameters: [
+            { name: 'symbol', in: 'query', required: true, schema: { type: 'string', default: 'FX:EURGBP' } },
+            { name: 'interval', in: 'query', required: false, schema: { type: 'string', default: '5' } },
+            { name: 'bars', in: 'query', required: false, schema: { type: 'integer', default: 500 } },
+            { name: 'before', in: 'query', required: false, schema: { type: 'integer' } },
+          ],
+          responses: { '200': { description: 'OHLCV candles array' } },
         },
       },
       '/api/v1/ai/scripts': {
-        get: { operationId: 'listSavedScripts', summary: 'List AI-accessible scripts' },
-        post: { operationId: 'saveVerifiedScript', summary: 'Save verified indicator script' },
+        get: {
+          operationId: 'listSavedScripts',
+          summary: 'List saved Pine scripts',
+          responses: { '200': { description: 'Saved scripts list' } },
+        },
+        post: {
+          operationId: 'saveVerifiedScript',
+          summary: 'Save a verified Pine script',
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/SaveScriptRequest' } } },
+          },
+          responses: { '200': { description: 'Saved script record' } },
+        },
       },
     },
   });
@@ -889,12 +1238,22 @@ app.get('/api/v1/ai/status', requireAiKey(null), (req, res) => {
   res.json({
     ok: true,
     status: 200,
+    apiVersion: '2.0.0',
     engineReady: Boolean(pineEngine),
     keyName: req.aiKey.name,
     scopes: req.aiKey.scopes,
     rateLimitPerMin: req.aiKey.rateLimitPerMin,
     requestCount: req.aiKey.requestCount,
     savedScriptsCount: (aiStore.scripts || []).length,
+    capabilities: [
+      'pine-v5-v6-validation',
+      'auto-fix',
+      'strategy-backtest',
+      'indicator-expiry-winrate',
+      'batch-test-multi-market',
+      'parameter-grid-optimizer',
+      'multi-page-real-ohlcv',
+    ],
     time: new Date().toISOString(),
   });
 });
@@ -908,7 +1267,15 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
         error: 'Server Pine engine bundle missing; run `npm run build` first.',
       });
     }
-    const { code, symbol = 'BINANCE:BTCUSDT', interval = '60', inputOverrides = {}, autoFix = true } = req.body || {};
+    const {
+      code,
+      symbol = 'BINANCE:BTCUSDT',
+      interval = '60',
+      bars = 1000,
+      expiryBars = [1, 3, 5],
+      inputOverrides = {},
+      autoFix = true,
+    } = req.body || {};
     if (!code || typeof code !== 'string' || !code.trim()) {
       return res.status(400).json({ ok: false, status: 400, error: 'Field "code" (Pine Script string) is required' });
     }
@@ -919,7 +1286,7 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
     const safeIv = sanitizeInterval(interval);
 
     const canBacktest = (req.aiKey.scopes || []).includes('pine:backtest');
-    const candleResp = await fetchCandlesData(safeSym, safeIv);
+    const candleResp = await fetchMultiPageCandles(safeSym, safeIv, bars);
     const candles = candleResp.candles || [];
     const result = pineEngine.executePineScript(code, candles, {
       symbol: safeSym,
@@ -935,6 +1302,7 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
         ? pineEngine.autoFixPineForTradingView(code)
         : undefined;
     const bt = canBacktest && result.backtest ? result.backtest : null;
+    const signals = evaluateIndicatorSignals(result, candles, expiryBars);
 
     const payload = {
       ok: result.ok,
@@ -942,10 +1310,16 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
       error: result.error,
       checkedAt: new Date().toISOString(),
       source: 'api-server',
-      symbol: String(symbol),
-      interval: String(interval),
+      symbol: safeSym,
+      interval: safeIv,
       candlesCount: candles.length,
       candlesSource: candleResp.source,
+      dateRange: candles.length
+        ? {
+            from: new Date(candles[0].time * 1000).toISOString(),
+            to: new Date(candles[candles.length - 1].time * 1000).toISOString(),
+          }
+        : null,
       script: {
         title: result.title,
         shorttitle: result.shorttitle,
@@ -970,6 +1344,7 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
         issues: result.validation,
         autoFixedCode,
       },
+      signals,
       backtest: bt
         ? {
             initialCapital: bt.initialCapital,
@@ -984,7 +1359,7 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
             maxDrawdownPct: bt.maxDrawdownPct,
             sharpeRatio: bt.sharpeRatio,
             buyAndHoldPct: bt.buyAndHoldPct,
-            recentTrades: bt.trades.slice(-10),
+            recentTrades: bt.trades.slice(-15),
           }
         : null,
       logs: result.logs,
@@ -998,16 +1373,16 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
         keyId: req.aiKey.id,
         keyName: req.aiKey.name,
         endpoint: 'POST /api/v1/ai/indicators/verify',
-        symbol: String(symbol),
-        interval: String(interval),
+        symbol: safeSym,
+        interval: safeIv,
         scriptTitle: result.title || 'Pine Script',
         ok: result.ok,
         compatibleWithTV: compatible,
         errorsCount,
         warningsCount,
         netProfitPct: bt?.netProfitPct,
-        winRatePct: bt?.winRatePct,
-        totalTrades: bt?.totalTrades,
+        winRatePct: bt?.winRatePct ?? signals.expiryStats[0]?.winRatePct ?? undefined,
+        totalTrades: bt?.totalTrades ?? (signals.buyCount + signals.sellCount),
         execTimeMs: payload.execTimeMs,
         source: 'api-server',
       },
@@ -1018,6 +1393,198 @@ app.post('/api/v1/ai/indicators/verify', requireAiKey('pine:validate'), async (r
     res.status(result.ok ? 200 : 422).json(payload);
   } catch (err) {
     res.status(500).json({ ok: false, status: 500, error: err?.message || 'Verification failed' });
+  }
+});
+
+// Multi-Symbol & Multi-Timeframe Batch Testing for AI Agents (up to 12 targets in ONE call!)
+app.post('/api/v1/ai/indicators/batch-test', requireAiKey('pine:backtest'), async (req, res) => {
+  try {
+    if (!pineEngine) {
+      return res.status(503).json({ ok: false, status: 503, error: 'Server Pine engine not built' });
+    }
+    const {
+      code,
+      targets = [
+        { symbol: 'FX:EURGBP', interval: '5' },
+        { symbol: 'FX:USDJPY', interval: '5' },
+        { symbol: 'FX:EURUSD', interval: '15' },
+        { symbol: 'BINANCE:BTCUSDT', interval: '15' },
+      ],
+      bars = 1000,
+      expiryBars = [1, 3, 5],
+      inputOverrides = {},
+    } = req.body || {};
+
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ ok: false, status: 400, error: 'Field "code" is required' });
+    }
+    if (code.length > 100_000) {
+      return res.status(413).json({ ok: false, status: 413, error: 'Pine script exceeds 100 KB' });
+    }
+    if (!Array.isArray(targets) || !targets.length) {
+      return res.status(400).json({ ok: false, status: 400, error: 'Non-empty targets array required' });
+    }
+
+    const cappedTargets = targets.slice(0, 12);
+    const cappedBars = Math.min(2000, Math.max(100, Number(bars) || 1000));
+    const results = [];
+
+    for (const t of cappedTargets) {
+      const sym = sanitizeSymbol(t?.symbol);
+      const iv = sanitizeInterval(t?.interval);
+      const cResp = await fetchMultiPageCandles(sym, iv, cappedBars);
+      const candles = cResp.candles || [];
+      const r = pineEngine.executePineScript(code, candles, {
+        symbol: sym,
+        interval: iv,
+        inputOverrides: inputOverrides && typeof inputOverrides === 'object' ? inputOverrides : {},
+      });
+      const sig = evaluateIndicatorSignals(r, candles, expiryBars);
+      const errorsCount = r.validation.filter((v) => v.severity === 'error').length + (r.ok ? 0 : 1);
+      results.push({
+        symbol: sym,
+        interval: iv,
+        candlesCount: candles.length,
+        candlesSource: cResp.source,
+        ok: r.ok,
+        compatibleWithTradingView: r.ok && errorsCount === 0,
+        error: r.error || null,
+        scriptType: r.scriptType,
+        buySignals: sig.buyCount,
+        sellSignals: sig.sellCount,
+        expiryStats: sig.expiryStats,
+        backtest: r.backtest
+          ? {
+              netProfitPct: r.backtest.netProfitPct,
+              winRatePct: r.backtest.winRatePct,
+              profitFactor: r.backtest.profitFactor,
+              maxDrawdownPct: r.backtest.maxDrawdownPct,
+              totalTrades: r.backtest.totalTrades,
+              sharpeRatio: r.backtest.sharpeRatio,
+            }
+          : null,
+        execTimeMs: Number(r.execTimeMs.toFixed(2)),
+      });
+    }
+
+    const okRows = results.filter((x) => x.ok);
+    const avgBtWr = okRows.filter((x) => x.backtest && x.backtest.totalTrades > 0);
+    const avgSigWr = okRows.filter((x) => x.expiryStats?.[0]?.winRatePct !== null);
+    res.json({
+      ok: true,
+      testedCount: results.length,
+      compatibleCount: okRows.filter((x) => x.compatibleWithTradingView).length,
+      summary: {
+        avgStrategyWinRatePct: avgBtWr.length
+          ? Number((avgBtWr.reduce((s, x) => s + x.backtest.winRatePct, 0) / avgBtWr.length).toFixed(2))
+          : null,
+        avgStrategyNetProfitPct: avgBtWr.length
+          ? Number((avgBtWr.reduce((s, x) => s + x.backtest.netProfitPct, 0) / avgBtWr.length).toFixed(2))
+          : null,
+        avgPrimaryExpiryWinRatePct: avgSigWr.length
+          ? Number((avgSigWr.reduce((s, x) => s + x.expiryStats[0].winRatePct, 0) / avgSigWr.length).toFixed(2))
+          : null,
+      },
+      results,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err?.message || 'Batch test failed' });
+  }
+});
+
+// Pine Script Parameter Grid Optimizer for AI Agents (up to 40 combinations on live candles!)
+app.post('/api/v1/ai/indicators/optimize', requireAiKey('pine:backtest'), async (req, res) => {
+  try {
+    if (!pineEngine) {
+      return res.status(503).json({ ok: false, status: 503, error: 'Server Pine engine not built' });
+    }
+    const {
+      code,
+      symbol = 'BINANCE:BTCUSDT',
+      interval = '60',
+      bars = 1000,
+      paramGrid = {},
+      metric = 'profitFactor',
+      expiryBar = 3,
+    } = req.body || {};
+
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ ok: false, error: 'Field "code" is required' });
+    }
+    if (code.length > 100_000) {
+      return res.status(413).json({ ok: false, error: 'Pine script exceeds 100 KB' });
+    }
+    const entries = Object.entries(paramGrid || {}).filter(([, vals]) => Array.isArray(vals) && vals.length > 0);
+    if (!entries.length) {
+      return res.status(400).json({ ok: false, error: 'paramGrid object with arrays of values is required' });
+    }
+
+    // Build Cartesian product capped at 40 runs
+    let combos = [{}];
+    for (const [key, vals] of entries) {
+      const next = [];
+      for (const base of combos) {
+        for (const v of vals.slice(0, 10)) {
+          next.push({ ...base, [key]: v });
+          if (next.length >= 40) break;
+        }
+        if (next.length >= 40) break;
+      }
+      combos = next;
+    }
+
+    const safeSym = sanitizeSymbol(symbol);
+    const safeIv = sanitizeInterval(interval);
+    const cResp = await fetchMultiPageCandles(safeSym, safeIv, Math.min(2000, Number(bars) || 1000));
+    const candles = cResp.candles || [];
+
+    const runs = combos.map((overrides) => {
+      const r = pineEngine.executePineScript(code, candles, {
+        symbol: safeSym,
+        interval: safeIv,
+        inputOverrides: overrides,
+      });
+      const sig = evaluateIndicatorSignals(r, candles, [expiryBar]);
+      const expStat = sig.expiryStats[0] || null;
+      const score =
+        metric === 'netProfitPct'
+          ? r.backtest?.netProfitPct ?? -9999
+          : metric === 'winRatePct'
+          ? r.backtest?.winRatePct ?? expStat?.winRatePct ?? -9999
+          : metric === 'expiryWinRate'
+          ? expStat?.winRatePct ?? -9999
+          : r.backtest?.profitFactor ?? (expStat?.winRatePct ?? -9999);
+      return {
+        params: overrides,
+        ok: r.ok,
+        score: Number.isFinite(score) ? Number(score.toFixed(4)) : -9999,
+        backtest: r.backtest
+          ? {
+              netProfitPct: r.backtest.netProfitPct,
+              winRatePct: r.backtest.winRatePct,
+              profitFactor: r.backtest.profitFactor,
+              maxDrawdownPct: r.backtest.maxDrawdownPct,
+              totalTrades: r.backtest.totalTrades,
+            }
+          : null,
+        signalsCount: sig.buyCount + sig.sellCount,
+        expiryWinRatePct: expStat?.winRatePct ?? null,
+      };
+    });
+
+    runs.sort((a, b) => b.score - a.score);
+    res.json({
+      ok: true,
+      symbol: safeSym,
+      interval: safeIv,
+      candlesCount: candles.length,
+      metric,
+      evaluatedCombinations: runs.length,
+      best: runs[0] || null,
+      topResults: runs.slice(0, 10),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err?.message || 'Optimization failed' });
   }
 });
 
@@ -1046,9 +1613,21 @@ app.post('/api/v1/ai/scripts', requireAiKey('scripts:write'), (req, res) => {
 });
 
 app.get('/api/v1/ai/candles', requireAiKey('market:read'), async (req, res) => {
-  const fullSymbol = String(req.query.symbol || 'BINANCE:BTCUSDT').trim();
-  const interval = String(req.query.interval || '60').trim();
-  const payload = await fetchCandlesData(fullSymbol, interval);
+  const fullSymbol = sanitizeSymbol(req.query.symbol);
+  const interval = sanitizeInterval(req.query.interval);
+  const bars = Number(req.query.bars || 0);
+  if (bars > 0 && !req.query.before) {
+    const multi = await fetchMultiPageCandles(fullSymbol, interval, bars);
+    return res.json({
+      ok: true,
+      symbol: fullSymbol,
+      interval,
+      source: multi.source,
+      count: multi.candles.length,
+      candles: multi.candles,
+    });
+  }
+  const payload = await fetchCandlesData(fullSymbol, interval, req.query.before);
   res.json({ ok: true, ...payload });
 });
 
@@ -1064,7 +1643,7 @@ app.get('*', (_req, res) => {
   res.sendFile(path.join(distDir, 'index.html'));
 });
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || (process.env.SPACE_ID ? 7860 : 3000));
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`TradingView RU server running on http://0.0.0.0:${PORT}`);
 });

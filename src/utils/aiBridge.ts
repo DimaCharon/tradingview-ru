@@ -122,10 +122,73 @@ export function createDefaultAiKeys(): AiApiKey[] {
   ];
 }
 
+const CUSTOM_AI_BACKEND_KEY = 'tv_ru_ai_backend_url';
+
+export function getCustomAiBackendUrl(): string {
+  try {
+    return (localStorage.getItem(CUSTOM_AI_BACKEND_KEY) || '').trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function setCustomAiBackendUrl(url: string): string {
+  const clean = String(url || '').trim().replace(/\/+$/, '');
+  try {
+    if (clean) localStorage.setItem(CUSTOM_AI_BACKEND_KEY, clean);
+    else localStorage.removeItem(CUSTOM_AI_BACKEND_KEY);
+  } catch {}
+  return clean;
+}
+
 export function getApiBaseUrl(): string {
+  const custom = getCustomAiBackendUrl();
+  if (custom) return custom;
   if (typeof window === 'undefined') return 'http://localhost:3000';
   if (isStaticHosting()) return window.location.origin + window.location.pathname.replace(/\/$/, '');
   return window.location.origin;
+}
+
+export function buildArenaPrompt(baseUrl: string, apiKey: string, symbol = 'FX:EURGBP', interval = '5'): string {
+  const isStatic = baseUrl.includes('github.io');
+  const apiUrlNote = isStatic
+    ? `${baseUrl} (ВНИМАНИЕ: GitHub Pages — статический фронт; для прямых HTTP POST-вызовов укажите URL вашего Render / Hugging Face Spaces / VPS сервера или используйте Headless CLI ниже)`
+    : baseUrl;
+
+  return `У тебя есть доступ к моему API тестирования и оптимизации индикаторов Pine Script® v5/v6 (TradingView RU AI Testing API v2).
+
+## Подключение по REST API
+- Base URL: ${apiUrlNote}
+- Авторизация: заголовок \`Authorization: Bearer ${apiKey}\`
+- OpenAPI 3.1 схема: \`GET ${baseUrl}/api/v1/ai/openapi.json\`
+- Гайд по эндпоинтам: \`GET ${baseUrl}/api/v1/ai/guide\`
+
+### Основные эндпоинты:
+1. \`POST ${baseUrl}/api/v1/ai/indicators/verify\` — проверка синтаксиса Pine v5/v6, автоисправление, бэктест стратегий И статистика винрейта BUY/SELL сигналов на экспирациях \`expiryBars: [1, 3, 5]\` до 3000 реальных свечей.
+   Пример тела:
+   \`\`\`json
+   {
+     "symbol": "${symbol}",
+     "interval": "${interval}",
+     "bars": 1500,
+     "expiryBars": [1, 3, 5],
+     "autoFix": true,
+     "code": "//@version=6\\n..."
+   }
+   \`\`\`
+2. \`POST ${baseUrl}/api/v1/ai/indicators/batch-test\` — массовый тест одного Pine-скрипта сразу на до 12 парах/таймфреймах (например FX:EURGBP 5m, FX:USDJPY 5m, BINANCE:BTCUSDT 15m, OANDA:XAUUSD 15m).
+3. \`POST ${baseUrl}/api/v1/ai/indicators/optimize\` — перебор сетки параметров \`paramGrid\` (до 40 комбинаций) на реальных свечах и ранжирование лучших настроек.
+4. \`GET ${baseUrl}/api/v1/ai/candles?symbol=${symbol}&interval=${interval}&bars=1500\` — загрузка реальных свечей OHLCV.
+5. \`POST ${baseUrl}/api/v1/ai/scripts\` — сохранить финальный проверенный скрипт (\`{ "name": "...", "code": "..." }\`).
+
+## Альтернатива для Arena.ai Agent Mode (прямо из репозитория без облачного сервера)
+\`\`\`bash
+git clone https://github.com/DimaCharon/tradingview-ru.git && cd tradingview-ru && npm ci
+node scripts/ai-verify.mjs --file ./indicator.pine --symbol ${symbol} --interval ${interval} --bars 1500 --expiry 1,3,5
+node scripts/ai-verify.mjs --file ./indicator.pine --batch FX:EURGBP:5,FX:USDJPY:5,BINANCE:BTCUSDT:15 --bars 1000
+\`\`\`
+
+Задача: протестируй мой индикатор/стратегию, найди ошибки совместимости с TradingView v6, проверь реальный винрейт и Profit Factor на живых свечах, оптимизируй параметры и верни финальный рабочий код!`;
 }
 
 export function buildOpenApiSpec(baseUrl?: string) {
@@ -133,10 +196,10 @@ export function buildOpenApiSpec(baseUrl?: string) {
   return {
     openapi: '3.1.0',
     info: {
-      title: 'TradingView RU — AI Pine Script® Verification API',
-      version: '1.0.0',
+      title: 'TradingView RU — AI Pine Script® Testing & Optimization API',
+      version: '2.0.0',
       description:
-        'API для подключения ИИ-агентов (ChatGPT, Claude, Python-боты, MCP) к проверке, автоисправлению и бэктесту индикаторов/стратегий Pine Script® v5/v6 на реальных рыночных свечах.',
+        'API для подключения ИИ-агентов (Arena.ai, ChatGPT Actions, Claude, Python) к проверке, автоисправлению, мультирыночному бэктесту и оптимизации индикаторов/стратегий Pine Script® v5/v6 на реальных рыночных свечах.',
     },
     servers: [{ url: serverUrl }],
     components: {
@@ -153,14 +216,14 @@ export function buildOpenApiSpec(baseUrl?: string) {
       '/api/v1/ai/status': {
         get: {
           operationId: 'getAiApiStatus',
-          summary: 'Проверить статус API-ключа и доступные права (scopes)',
+          summary: 'Проверить статус API-ключа, права (scopes) и готовность Pine движка',
           responses: { '200': { description: 'Статус ключа и сервиса' } },
         },
       },
       '/api/v1/ai/indicators/verify': {
         post: {
           operationId: 'verifyPineIndicator',
-          summary: 'Проверить индикатор или стратегию Pine Script® v5/v6 на реальных свечах',
+          summary: 'Проверить индикатор/стратегию Pine Script® v5/v6 + бэктест + экспирационный винрейт сигналов',
           requestBody: {
             required: true,
             content: {
@@ -172,13 +235,20 @@ export function buildOpenApiSpec(baseUrl?: string) {
                     code: { type: 'string', description: 'Исходный код Pine Script® v5/v6' },
                     symbol: {
                       type: 'string',
-                      default: 'BINANCE:BTCUSDT',
-                      description: 'Тикер (например BINANCE:BTCUSDT, RUS:SBER, NASDAQ:AAPL)',
+                      default: 'FX:EURGBP',
+                      description: 'Тикер (например FX:EURGBP, FX:USDJPY, BINANCE:BTCUSDT, RUS:SBER, OANDA:XAUUSD)',
                     },
                     interval: {
                       type: 'string',
-                      default: '60',
+                      default: '5',
                       description: 'Таймфрейм: 1, 5, 15, 30, 60, 240, D, W',
+                    },
+                    bars: { type: 'integer', default: 1000, description: 'Глубина истории (100..3000 свечей)' },
+                    expiryBars: {
+                      type: 'array',
+                      items: { type: 'integer' },
+                      default: [1, 3, 5],
+                      description: 'Горизонты экспирации (в барах) для оценки винрейта BUY/SELL маркеров',
                     },
                     autoFix: {
                       type: 'boolean',
@@ -194,7 +264,70 @@ export function buildOpenApiSpec(baseUrl?: string) {
               },
             },
           },
-          responses: { '200': { description: 'Отчёт проверки синтаксиса, совместимости и бэктеста' } },
+          responses: { '200': { description: 'Отчёт проверки синтаксиса, сигналов, экспираций и бэктеста' } },
+        },
+      },
+      '/api/v1/ai/indicators/batch-test': {
+        post: {
+          operationId: 'batchTestPineIndicator',
+          summary: 'Массовый тест одного Pine-скрипта сразу на до 12 парах и таймфреймах',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['code', 'targets'],
+                  properties: {
+                    code: { type: 'string' },
+                    bars: { type: 'integer', default: 1000 },
+                    expiryBars: { type: 'array', items: { type: 'integer' }, default: [1, 3, 5] },
+                    targets: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: { symbol: { type: 'string' }, interval: { type: 'string' } },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '200': { description: 'Сводный отчёт по всем парам' } },
+        },
+      },
+      '/api/v1/ai/indicators/optimize': {
+        post: {
+          operationId: 'optimizePineParameters',
+          summary: 'Оптимизация сетки параметров input.* (до 40 комбинаций) на реальных свечах',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['code', 'paramGrid'],
+                  properties: {
+                    code: { type: 'string' },
+                    symbol: { type: 'string', default: 'BINANCE:BTCUSDT' },
+                    interval: { type: 'string', default: '60' },
+                    bars: { type: 'integer', default: 1000 },
+                    metric: { type: 'string', enum: ['profitFactor', 'netProfitPct', 'winRatePct', 'expiryWinRate'] },
+                    paramGrid: { type: 'object' },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '200': { description: 'Топ-10 лучших комбинаций параметров' } },
+        },
+      },
+      '/api/v1/ai/candles': {
+        get: {
+          operationId: 'getHistoricalCandles',
+          summary: 'Получить реальные исторические свечи OHLCV (до 3000 баров)',
+          responses: { '200': { description: 'Массив свечей OHLCV' } },
         },
       },
       '/api/v1/ai/scripts': {
@@ -336,10 +469,16 @@ export async function executeAiVerifyRequest(params: {
   const symbol = request.symbol || 'BINANCE:BTCUSDT';
   const interval = request.interval || '60';
 
-  // Try real Express backend first when not on static hosting
-  if (!isStaticHosting()) {
+  // Try real Express backend (local origin OR user-configured remote Render/HF/VPS URL)
+  const customBackend = getCustomAiBackendUrl();
+  const remoteVerifyUrl = customBackend
+    ? `${customBackend}/api/v1/ai/indicators/verify`
+    : !isStaticHosting()
+    ? '/api/v1/ai/indicators/verify'
+    : '';
+  if (remoteVerifyUrl) {
     try {
-      const resp = await fetch('/api/v1/ai/indicators/verify', {
+      const resp = await fetch(remoteVerifyUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
