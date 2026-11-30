@@ -1640,15 +1640,19 @@ app.get('/api/v1/ai/logs', requireAiKey(null), (_req, res) => {
   res.json({ ok: true, logs: aiStore.logs || [] });
 });
 
-// Serve static Vite build
-app.use(express.static(distDir, { maxAge: '1h' }));
+// Serve static Vite build & listen when running as standalone Node server (Render, VPS, local)
+// On Vercel, static files are served from dist/ by Edge CDN and api/index.js exports this Express app.
+if (!process.env.VERCEL) {
+  app.use(express.static(distDir, { maxAge: '1h' }));
 
-// SPA fallback
-app.get('*', (_req, res) => {
-  res.sendFile(path.join(distDir, 'index.html'));
-});
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
 
-const PORT = Number(process.env.PORT || (process.env.SPACE_ID ? 7860 : 3000));
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`TradingView RU server running on http://0.0.0.0:${PORT}`);
-});
+  const PORT = Number(process.env.PORT || (process.env.SPACE_ID ? 7860 : 3000));
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`TradingView RU server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+export default app;
