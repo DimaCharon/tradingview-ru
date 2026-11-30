@@ -24,7 +24,12 @@ app.set('trust proxy', 1);
 // Defensive Security Headers (Anti-XSS, Clickjacking, MIME-sniffing, Referrer leakage)
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  if (process.env.SPACE_ID) {
+    // Allow embedding inside Hugging Face Spaces iframe while blocking arbitrary third-party clickjacking
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'self' https://huggingface.co https://*.hf.space");
+  } else {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  }
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
