@@ -11,3 +11,7 @@ coverage/
 server/.ai-keys-store.json
 server/pine-engine.mjs
 
+
+# Private research datasets and episode tokens
+binary-transitions.jsonl
+.binary-episode*

@@ -455,6 +455,7 @@ console.log(report);`;
 
       {/* Section Tabs */}
       <div className="flex items-center gap-1.5 overflow-x-auto tv-hide-scrollbar pb-1 border-b border-[#e0e3eb] dark:border-[#2a2e39]">
+        {isAdmin && <button onClick={() => navigate('/binary')} className="px-4 py-2.5 rounded-t-xl text-xs sm:text-sm font-semibold text-emerald-500 border-b-2 border-emerald-500 flex items-center gap-2 whitespace-nowrap"><Bot className="w-4 h-4" />Бинарные опционы · AI Lab</button>}
         {[
           { id: 'profile' as AccountTab, label: 'Профиль и подписка', icon: <UserIcon className="w-4 h-4" /> },
           { id: 'security' as AccountTab, label: 'Безопасность', icon: <Shield className="w-4 h-4" /> },

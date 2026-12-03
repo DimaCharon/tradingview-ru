@@ -57,7 +57,7 @@ function readRouteFromLocation(): { pathname: string; search: string } {
     }
     // Strip repo subpath like /tradingview-ru or /tradingview-ru/
     const parts = window.location.pathname.split('/').filter(Boolean);
-    const known = new Set(['chart', 'markets', 'screener', 'heatmap', 'calendar', 'ideas', 'scripts', 'brokers', 'demo', 'pricing', 'symbols', 'account']);
+    const known = new Set(['chart', 'markets', 'screener', 'heatmap', 'calendar', 'ideas', 'scripts', 'brokers', 'demo', 'pricing', 'symbols', 'account', 'binary']);
     if (parts.length >= 2 && known.has(parts[1])) {
       return { pathname: '/' + parts.slice(1).join('/'), search: window.location.search || '' };
     }

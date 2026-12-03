@@ -99,6 +99,7 @@ export const Header: React.FC = () => {
             <span className="truncate">Поиск (Ctrl+K)</span>
           </button>
 
+          {isAdmin && <button onClick={() => go('/binary')} className="shrink-0 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-500/10 text-emerald-500 border border-emerald-500/30">Бинарные опционы</button>}
           {/* Primary Nav */}
           <nav className="hidden xl:flex items-center gap-0.5">
             {/* Продукты */}

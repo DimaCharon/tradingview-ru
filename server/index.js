@@ -1,4 +1,5 @@
 import express from 'express';
+import { registerBinaryApi } from './binary-api.mjs';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -1638,6 +1639,11 @@ app.get('/api/v1/ai/candles', requireAiKey('market:read'), async (req, res) => {
 
 app.get('/api/v1/ai/logs', requireAiKey(null), (_req, res) => {
   res.json({ ok: true, logs: aiStore.logs || [] });
+});
+
+registerBinaryApi(app, {
+  fetchCandles: fetchMultiPageCandles, safeEqualStr,
+  limiter: createRateLimiter({ windowMs: 60000, max: 60, keyFn: req => req.ip }),
 });
 
 // Serve static Vite build & listen when running as standalone Node server (Render, VPS, local)

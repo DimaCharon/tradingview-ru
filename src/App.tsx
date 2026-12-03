@@ -18,6 +18,7 @@ import { IdeasPage } from './pages/IdeasPage';
 import { ScriptsPage } from './pages/ScriptsPage';
 import { BrokersPage } from './pages/BrokersPage';
 import { PricingPage } from './pages/PricingPage';
+import { BinaryOptionsPage } from './pages/BinaryOptionsPage';
 import { AccountPage } from './pages/AccountPage';
 
 const AppRouter: React.FC = () => {
@@ -57,6 +58,8 @@ const AppRouter: React.FC = () => {
     page = <BrokersPage />;
   } else if (pathname === '/pricing') {
     page = <PricingPage />;
+  } else if (pathname === '/binary') {
+    page = <BinaryOptionsPage />;
   } else if (pathname === '/account') {
     page = <AccountPage />;
   }
