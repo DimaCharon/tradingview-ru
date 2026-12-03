@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { createSession, stepSession, observation, TRAINER_ACCOUNT } from './binary-engine.mjs';
 
 export function registerBinaryApi(app, { fetchCandles, safeEqualStr, limiter }) {
@@ -18,7 +19,7 @@ export function registerBinaryApi(app, { fetchCandles, safeEqualStr, limiter }) 
   function seal(s) {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
-    const encrypted = Buffer.concat([cipher.update(JSON.stringify(s)),cipher.final()]);
+    const encrypted = Buffer.concat([cipher.update(deflateRawSync(Buffer.from(JSON.stringify(s)))),cipher.final()]);
     return Buffer.concat([iv,cipher.getAuthTag(),encrypted]).toString('base64url');
   }
   function open(token) {
@@ -26,7 +27,7 @@ export function registerBinaryApi(app, { fetchCandles, safeEqualStr, limiter }) 
     const b = Buffer.from(token, 'base64url');
     const cipher = crypto.createDecipheriv('aes-256-gcm', aesKey, b.subarray(0,12));
     cipher.setAuthTag(b.subarray(12,28));
-    const s = JSON.parse(Buffer.concat([cipher.update(b.subarray(28)),cipher.final()]).toString());
+    const s = JSON.parse(inflateRawSync(Buffer.concat([cipher.update(b.subarray(28)),cipher.final()]), { maxOutputLength: 2000000 }).toString());
     if (!s.expiresAt || Date.now() > s.expiresAt) throw new Error('Эпизод истёк (24 часа). Создайте новый.');
     return s;
   }
