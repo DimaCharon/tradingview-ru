@@ -22,7 +22,10 @@ import { BinaryOptionsPage } from './pages/BinaryOptionsPage';
 import { AccountPage } from './pages/AccountPage';
 
 const AppRouter: React.FC = () => {
-  const { pathname } = useApp();
+  const { pathname, user } = useApp();
+
+  // A separate shell prevents site navigation / promo buttons from covering the terminal.
+  if (pathname === '/binary') return <><BinaryOptionsPage key={user.id} /><AuthModal /></>;
 
   // Supercharts takes full viewport (no site header/footer) — exact 1:1 TradingView behavior!
   if (pathname === '/chart' || pathname.startsWith('/chart/')) {

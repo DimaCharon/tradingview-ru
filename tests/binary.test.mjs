@@ -57,7 +57,7 @@ test('API auth, encrypted state, CORS, replay, export, tampering and expiry', as
     assert.equal((await request('/account',null,'wrong')).status,401);
     const preflight=await fetch(base+'/step',{method:'OPTIONS',headers:{Origin:'https://example.com','Access-Control-Request-Headers':'authorization,content-type'}});
     assert.equal(preflight.status,204);assert.equal(preflight.headers.get('access-control-allow-origin'),'*');
-    const account=await request('/account');assert.equal(account.data.account.role,'trainer');
+    const account=await request('/account');assert.equal(account.data.account.role,'user');
     const start=await request('/sessions',{symbol:'BINANCE:BTCUSDT',interval:'1',bars:120});
     assert.equal(start.status,200);assert.equal(start.data.observation.candles.length,60);
     assert.ok(!start.data.stateToken.includes('close'));assert.equal(start.data.observation.candles.at(-1).time,candles[59].time);

@@ -1643,6 +1643,8 @@ app.get('/api/v1/ai/logs', requireAiKey(null), (_req, res) => {
 
 registerBinaryApi(app, {
   fetchCandles: fetchMultiPageCandles, safeEqualStr,
+  executePine: pineEngine?.executePineScript,
+  loginLimiter: createRateLimiter({ windowMs: 60000, max: 6, keyFn: req => req.ip }),
   limiter: createRateLimiter({ windowMs: 60000, max: 60, keyFn: req => req.ip }),
 });
 

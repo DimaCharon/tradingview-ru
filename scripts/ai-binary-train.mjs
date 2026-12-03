@@ -2,13 +2,23 @@
 // BINARY_API_URL=https://... AI_TRAINING_KEY=... node scripts/ai-binary-train.mjs
 import fs from 'node:fs';
 const base = (process.env.BINARY_API_URL || 'http://127.0.0.1:3000').replace(/\/$/,'');
-const key = process.env.AI_TRAINING_KEY;
-if (!key || key.length < 24) throw new Error('Set AI_TRAINING_KEY in your environment (never in source control)');
+let key = process.env.AI_TRAINING_KEY;
+if (!key && process.env.AI_TRAINER_USERNAME && process.env.AI_TRAINER_PASSWORD) {
+  const response = await fetch(`${base}/api/v1/binary/login`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:process.env.AI_TRAINER_USERNAME,password:process.env.AI_TRAINER_PASSWORD}),signal:AbortSignal.timeout(45000)});
+  const login = await response.json();
+  if (!response.ok) throw new Error(login.error || 'Server login failed');
+  key = login.sessionToken;
+}
+if (!key) throw new Error('Set AI_TRAINER_USERNAME + AI_TRAINER_PASSWORD, or AI_TRAINING_KEY (never in source control)');
 async function post(path,body) {
   const r=await fetch(`${base}/api/v1/binary/${path}`,{method:'POST',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(45000)});
   const data=await r.json();if(!r.ok)throw new Error(data.error || `HTTP ${r.status}`);return data;
 }
 let episode=await post('sessions',{symbol:process.env.BINARY_SYMBOL || 'BINANCE:BTCUSDT',interval:'1',bars:200,payout:0.8});
+if (process.env.BINARY_PINE_FILE) {
+  const tested = await post('indicators/test', {stateToken:episode.stateToken,code:fs.readFileSync(process.env.BINARY_PINE_FILE,'utf8'),expiryBars:1,stake:100});
+  console.log('Indicator report:',JSON.stringify(tested.report));
+}
 const dataset=[];
 // Baseline: compare latest close with mean of the last 10 visible bars.
 // To connect an actual model, replace only this decision function.

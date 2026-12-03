@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Trading Lab • Quote Bridge",
+  "version": "1.0.0",
+  "description": "Передача только выбранной видимой пары и цены между вкладками по явному согласию. Без паролей, cookies и сделок.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_popup": "popup.html", "default_title": "Trading Lab Quote Bridge"}
+}

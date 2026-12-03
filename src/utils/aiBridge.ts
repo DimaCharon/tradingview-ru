@@ -85,6 +85,7 @@ export function generateAiApiKey(): string {
 }
 
 export const DEFAULT_ADMIN_ID = 'acc-admin-dimacharon';
+export const DEFAULT_TRAINER_ID = 'acc-user-ai-trainer';
 
 export function createDefaultAccounts(): UserAccount[] {
   const now = new Date().toISOString();
@@ -98,6 +99,18 @@ export function createDefaultAccounts(): UserAccount[] {
       plan: 'Premium', // Максимальная существующая подписка
       bio: 'Администратор платформы TradingView RU & Pine Script® v6 Studio',
       avatarColor: '#2962ff',
+      createdAt: now,
+      lastLoginAt: now,
+    },
+    {
+      id: DEFAULT_TRAINER_ID,
+      username: 'AI_Trainer',
+      email: 'ai-trainer@demo.local',
+      passwordHash: 'tvhash_e73686efad8915e320b86d2937b6a331',
+      role: 'user',
+      plan: 'Premium',
+      bio: 'Учебный аккаунт ИИ: бинарный демосчёт и индикаторы, без прав администратора',
+      avatarColor: '#7c3aed',
       createdAt: now,
       lastLoginAt: now,
     },

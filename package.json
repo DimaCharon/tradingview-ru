@@ -10,7 +10,7 @@
     "server": "node server/index.js",
     "start": "node server/index.js",
     "ai:verify": "node scripts/ai-verify.mjs",
-    "test:binary": "node --test tests/binary.test.mjs",
+    "test:binary": "node --test tests/binary*.test.mjs",
     "ai:binary": "node scripts/ai-binary-train.mjs"
   },
   "dependencies": {

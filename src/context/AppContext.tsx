@@ -40,6 +40,7 @@ import {
 import {
   buildOpenApiSpec,
   createDefaultAccounts,
+  DEFAULT_TRAINER_ID,
   createDefaultAiKeys,
   executeAiVerifyRequest,
   generateAiApiKey,
@@ -369,9 +370,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Full Account System (pre-seeded Admin account with max existing plan 'Premium')
   const [accounts, setAccounts] = useState<UserAccount[]>(() => {
     const saved = loadLS<UserAccount[]>('tv_ru_accounts_v1', []);
-    if (saved.length > 0 && saved.some((a) => a.role === 'admin')) return saved;
     const defaults = createDefaultAccounts();
-    return saved.length > 0 ? [defaults[0], ...saved] : defaults;
+    const merged = [...saved];
+    if (!merged.some(a => a.role === 'admin')) merged.unshift(defaults[0]);
+    if (!merged.some(a => a.id === DEFAULT_TRAINER_ID)) merged.push(defaults[1]);
+    return merged;
   });
 
   const [sessionAccountId, setSessionAccountId] = useState<string | null>(() => {
@@ -1021,6 +1024,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       setSessionAccountId(found.id);
       setAuthOpen(false);
+      if (found.id === DEFAULT_TRAINER_ID) navigate('/binary');
       pushToast(
         `С возвращением, ${found.username}!`,
         `Тариф ${found.plan}`,
@@ -1028,7 +1032,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       return { ok: true };
     },
-    [accounts, loginLockState, pushToast]
+    [accounts, loginLockState, pushToast, navigate]
   );
 
   const registerAccount = useCallback(

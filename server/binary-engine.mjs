@@ -1,5 +1,5 @@
 // Shared, deterministic paper-trading engine. Never connects to a broker.
-export const TRAINER_ACCOUNT = { id: 'binary-ai-trainer', username: 'AI Binary Trainer', role: 'trainer', mode: 'paper-only' };
+export const TRAINER_ACCOUNT = { id: 'acc-user-ai-trainer', username: 'AI_Trainer', role: 'user', mode: 'paper-only' };
 const number = (v, low, high, name) => {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < low || v > high) throw new Error(`Invalid ${name}: ${low}..${high}`);
   return v;
