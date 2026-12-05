@@ -13,7 +13,9 @@ export function registerBinaryApi(app, { fetchCandles, safeEqualStr, limiter, lo
   const password = process.env.AI_TRAINER_PASSWORD || '';
   const passwordEnabled = username.length >= 2 && password.length >= 12;
   const passwordDigest = passwordEnabled ? crypto.scryptSync(password, 'tvru-binary-login-v1', 32) : null;
-  const stateSecret = process.env.BINARY_STATE_SECRET || trainerKey || adminKey || (passwordEnabled ? username + ':' + password : '');
+  // Blind-state encryption must never be derived from a learner's login password.
+  const privateStateSecret = [process.env.BINARY_STATE_SECRET || '', trainerKey, adminKey].find(s => s.length >= 32);
+  const stateSecret = privateStateSecret || (passwordEnabled ? username + ':' + password : '');
   const aesKey = crypto.createHash('sha256').update(stateSecret || crypto.randomBytes(32)).digest();
   function auth(req, res, next) {
     const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
@@ -58,6 +60,7 @@ export function registerBinaryApi(app, { fetchCandles, safeEqualStr, limiter, lo
     res.json({ok:true,account:{...TRAINER_ACCOUNT,username,role:'user'},sessionToken:seal({purpose:'binary-login',username,expiresAt:Date.now()+8*3600000}),expiresIn:8*3600});
   });
   function readPractice(body) {
+    if(!privateStateSecret)throw new Error('Для слепой практики настройте отдельный BINARY_STATE_SECRET минимум 32 символа, не передавайте его обучаемому');
     const s=open(body?.stateToken);
     if(s.purpose!=='binary-practice'||!Array.isArray(s.candles)||s.practice?.protectedFuture!==true)throw new Error('Protected practice token required');
     return s;
@@ -78,6 +81,7 @@ export function registerBinaryApi(app, { fetchCandles, safeEqualStr, limiter, lo
   app.use(prefix, auth);
   // Teacher import requires an authenticated server session or a configured API key.
   app.post(`${prefix}/sessions/import`, (req,res)=>{
+    if(!privateStateSecret)return res.status(503).json({ok:false,error:'Для защиты будущих свечей задайте BINARY_STATE_SECRET (случайный секрет ≥32 символов, не пароль обучаемого) и выполните Redeploy. Также подходит приватный AI_TRAINING_KEY / ADMIN_API_SECRET ≥32 символов.'});
     try{
       const b=req.body||{};
       if(!Array.isArray(b.dataset?.candles)||b.dataset.candles.length>600)throw new Error('Импорт: один участок 80..600 свечей');

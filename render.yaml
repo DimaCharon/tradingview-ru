@@ -13,5 +13,7 @@ services:
         sync: false
       - key: AI_TRAINING_KEY
         generateValue: true
+      - key: BINARY_STATE_SECRET
+        generateValue: true
       - key: ADMIN_API_SECRET
         generateValue: true

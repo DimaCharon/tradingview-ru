@@ -7,7 +7,7 @@ const candles=Array.from({length:120},(_,i)=>({time:1700000000+i*60,open:100+i,c
 test('ordinary server username/password issues bounded user session, supports indicators and rejects future access',async()=>{
   const old={...process.env};
   process.env.AI_TRAINER_USERNAME='AI_Trainer';process.env.AI_TRAINER_PASSWORD='test-password-only-for-unit-tests';
-  delete process.env.AI_TRAINING_KEY;delete process.env.ADMIN_API_SECRET;
+  delete process.env.AI_TRAINING_KEY;delete process.env.ADMIN_API_SECRET;delete process.env.BINARY_STATE_SECRET;
   const app=express();app.use(express.json());
   registerBinaryApi(app,{fetchCandles:async()=>({candles,source:'fixture'}),safeEqualStr:(a,b)=>a===b,limiter:(_q,_s,n)=>n(),executePine:(_code,visible)=>({ok:true,markers:[{time:visible.at(-1).time,text:'CALL'}]})});
   const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
@@ -19,6 +19,8 @@ test('ordinary server username/password issues bounded user session, supports in
     assert.equal(login.status,200);assert.equal(login.data.account.role,'user');assert.equal(login.data.expiresIn,28800);
     assert.equal((await req('/account',null,login.data.sessionToken)).status,200);
     assert.equal((await req('/account')).status,401);
+    const refused=await req('/sessions/import',{dataset:{pair:'AUDCAD_otc',timeframe:60,kind:'broker-ohlc',candles}},login.data.sessionToken);
+    assert.equal(refused.status,503); // Knowing the learner login password must not reveal the encryption key.
     const session=await req('/sessions',{symbol:'BINANCE:BTCUSDT',interval:'1',bars:120},login.data.sessionToken);
     assert.equal(session.status,200);
     const report=await req('/indicators/test',{stateToken:session.data.stateToken,code:'fixture',expiryBars:1},login.data.sessionToken);
