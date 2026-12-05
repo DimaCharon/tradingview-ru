@@ -8,6 +8,8 @@ test('catalog separates OTC and regular and never persists account fields',()=>{
   assert.equal(r.assets.length,2);assert.equal(r.assets[0].pair,'AUDCAD_otc');assert.equal(r.assets[0].otc,true);assert.equal(r.assets[1].otc,false);
   assert.ok(!JSON.stringify(r).includes('password'));assert.ok(!JSON.stringify(r).includes('secret'));
   assert.equal(normalizePair('AUD/CAD (OTC)'),'AUDCAD_otc');
+  assert.equal(parseMarket('assets',{assets:'wrong'}).assets.length,0);
+  assert.equal(parseMarket('assets',[null,3,'bad']).assets.length,0);
 });
 test('only allowlisted events; auth frames, unnamed JSON and incomplete binary attachments dropped',()=>{
   const decode=createDecoder();

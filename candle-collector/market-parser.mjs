@@ -68,8 +68,9 @@ export function parseMarket(event,data,{tupleOrder='disabled'}={}) {
   const out={assets:[],bars:[],ticks:[],rejected:0};
   if(!EVENTS.has(event))return out;
   if(['updateAssets','assets','assetList'].includes(event)) {
-    const list=Array.isArray(data)?data:(data?.assets || []);
+    const list=Array.isArray(data)?data:(Array.isArray(data?.assets)?data.assets:[]);
     for(const item of list.slice(0,3000)) {
+      if(!item||typeof item!=='object')continue;
       const pair=Array.isArray(item)?normalizePair(item[1]):PAIR(item);
       const rawName=Array.isArray(item)?item[2]:(item.name ?? item.label ?? pair);
       const label=typeof rawName==='string'?rawName.replace(/[<>\x00-\x1f]/g,'').slice(0,80):pair;
