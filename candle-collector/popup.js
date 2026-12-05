@@ -1,0 +1,1 @@
+document.getElementById('open').onclick=async()=>{const [tab]=await chrome.tabs.query({active:true,currentWindow:true});await chrome.storage.local.set({suggestedTabId:tab?.id});await chrome.tabs.create({url:chrome.runtime.getURL('dashboard.html')});window.close();};

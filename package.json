@@ -11,7 +11,8 @@
     "start": "node server/index.js",
     "ai:verify": "node scripts/ai-verify.mjs",
     "test:binary": "node --test tests/binary*.test.mjs",
-    "ai:binary": "node scripts/ai-binary-train.mjs"
+    "ai:binary": "node scripts/ai-binary-train.mjs",
+    "test:collector:browser": "node tests/candle-collector.browser.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",

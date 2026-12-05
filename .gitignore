@@ -15,3 +15,6 @@ server/pine-engine.mjs
 # Private research datasets and episode tokens
 binary-transitions.jsonl
 .binary-episode*
+
+# Browser collector test artifacts
+.cache/
